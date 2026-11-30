@@ -270,7 +270,8 @@
 // v402 (#1160): precache public_places.js; refresh passenger_order_utils.js + screens/route_picker.js + screens/map.js + styles/cloud.css — public places (airports, stations) as quick buttons in /route-picker and pins on /map.
 // v437 (BD-MAP-MAPLIBRE-M2, BD-DOCS-053): precache map_renderer.js + maplibre_config.js + maplibre_loader.js; refresh screens/map.js + styles/cloud.css — provider-neutral map seam (MapLibre when a style is configured, else Mapbox). The vendored maplibre-gl bundle is NOT precached.
 // v438 (BD-WELCOME-INTEGRATION-01C): refresh precached styles/cloud.css for Welcome visual fixes.
-const VERSION    = 'v438';
+// v439 (BD-WELCOME-NOTIFICATION-PREFERENCE-01, BD-WELCOME-TIMER-OWNERSHIP-01 R3): refresh precached src/screens/welcome.js for preference deferral and navigation ownership.
+const VERSION    = 'v439';
 const CACHE_NAME = `bazardrive-${VERSION}`;
 
 const PRECACHE = [

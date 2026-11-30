@@ -86,16 +86,6 @@ function getStepOverride() {
   return step && STEPS.has(step) ? step : null;
 }
 
-function getCurrentHashRoute() {
-  const hash = window.location.hash || '#/welcome';
-  const fullPath = hash.startsWith('#') ? hash.slice(1) : hash;
-  return (fullPath.split('?')[0] || '/welcome');
-}
-
-function isWelcomeRouteActive() {
-  return getCurrentHashRoute() === '/welcome';
-}
-
 // ── Step renderers ───────────────────────────────────────────────────────────
 function welcomeStepHtml() {
   return `
@@ -225,7 +215,7 @@ function errorStepHtml() {
 }
 
 // ── Default export ───────────────────────────────────────────────────────────
-export default function welcome() {
+export default function welcome({ isCurrent = () => true } = {}) {
   const root = document.createElement('section');
   root.className = 'screen screen--welcome screen--ob';
 
@@ -247,8 +237,35 @@ export default function welcome() {
 
   let step = stepOverride || 'welcome';
   let selectedRole = null;
-  let loadingTimer = null;
-  let loadingRunId = 0;
+  let disposed = false;
+  let loadingRun = null;
+  const mountedHash = window.location.hash;
+  const ownsScreen = () => !disposed && isCurrent() && window.location.hash === mountedHash;
+
+  function detachLoading() {
+    const run = loadingRun;
+    loadingRun = null;
+    if (run) window.removeEventListener('popstate', onHistoryTraversal);
+    return run;
+  }
+
+  function cancelLoading() {
+    const run = detachLoading();
+    if (run) clearTimeout(run.timer);
+    return run;
+  }
+
+  function onHistoryTraversal() {
+    const run = cancelLoading();
+    // A changed hash is handled by Router. Traversing to a different entry
+    // with the same hash keeps this view, so make its previous step usable.
+    if (run && ownsScreen()) goStep(run.previousStep);
+  }
+
+  function dispose() {
+    disposed = true;
+    cancelLoading();
+  }
 
   function rerender() {
     root.innerHTML = htmlForStep();
@@ -272,15 +289,20 @@ export default function welcome() {
   }
 
   function startLoading() {
-    const runId = ++loadingRunId;
+    if (!ownsScreen()) return;
+    const previousStep = loadingRun?.previousStep ?? step;
+    cancelLoading();
+    const run = { timer: null, previousStep };
+    loadingRun = run;
+    window.addEventListener('popstate', onHistoryTraversal);
     goStep('loading');
-    // UI-only transition. No backend call.
-    if (loadingTimer) clearTimeout(loadingTimer);
-    loadingTimer = setTimeout(() => {
-      // BD-ONBOARDING-02 — Stale timer guard. If the user leaves /welcome
-      // before the UI-only timer fires, the old callback must not persist
-      // state, consume a pending router action, or override the new route.
-      if (runId !== loadingRunId || !isWelcomeRouteActive()) return;
+    run.timer = setTimeout(() => {
+      if (loadingRun !== run) return;
+      if (!ownsScreen()) {
+        cancelLoading();
+        return;
+      }
+      detachLoading();
 
       // Persist role + welcomeSeen.
       user.set({ welcomeSeen: true, role: selectedRole || 'passenger' });
@@ -327,24 +349,12 @@ export default function welcome() {
       });
     } else if (step === 'permissions') {
       root.querySelector('#ob-perm-continue')?.addEventListener('click', () => {
-        // BD-ONBOARDING-01 — Permissions are UI-only preferences in
-        // this slice (no real geolocation API call, no real
-        // notification API request). The two actions diverge here at
-        // the user-record level: Продолжить stamps the optional
-        // preference on; Разрешить позже stamps it OFF (Codex P2 #2 —
-        // the default user state has `notificationsEnabled: true`, so
-        // a silent advance would leave the user record reading as
-        // "enabled" even though the driver explicitly deferred).
+        if (!ownsScreen()) return;
+        // Welcome records a local app preference only.
         user.set({ notificationsEnabled: true });
         startLoading();
       });
-      root.querySelector('#ob-perm-later')?.addEventListener('click', () => {
-        // Codex P2 #2 — explicitly stamp `notificationsEnabled: false`
-        // so the "deferred" choice is reflected in the persisted user
-        // record. The driver can re-enable later from /profile.
-        user.set({ notificationsEnabled: false });
-        startLoading();
-      });
+      root.querySelector('#ob-perm-later')?.addEventListener('click', startLoading);
     } else if (step === 'loading') {
       // No bindings — the timer drives the transition.
     } else if (step === 'error') {
@@ -355,5 +365,5 @@ export default function welcome() {
   }
 
   rerender();
-  return root;
+  return { view: root, dispose };
 }
