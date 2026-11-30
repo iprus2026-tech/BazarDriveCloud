@@ -4,7 +4,7 @@ docType: process
 title: Mini Yonder Backend Spine docs build integration
 owner: docs-contract-agent
 status: current
-revision: 2026-11-20
+revision: 2026-11-30
 effectiveFrom: 2026-06-19
 reviewAfter: 2026-12-19
 visibleFor: [developer, dispatcher, product, qa]
@@ -23,9 +23,19 @@ related:
   issues:
     - 820
     - 821
+    - 825
     - 931
+    - 947
+    - 948
+    - 949
   prs:
+    - 934
+    - 936
+    - 938
+    - 940
+    - 944
     - 981
+    - 1151
 tags: [process, mini-yonder, backend, database, docs-site]
 slug: /processes/mini-yonder-backend-spine
 ---
@@ -46,36 +56,47 @@ _Historical concept mock: labels inside this image predate the implemented serve
 | **DARK** | The route/module seam exists but intentionally returns `501 NOT_IMPLEMENTED`, or its infrastructure adapter is not active. |
 | **PILOT-BLOCKED** | The implementation exists, but a documented identity, authorization, delivery, operational, or activation gap prevents pilot use. |
 
-## Live baseline — 24 July 2026
+## Live baseline — 30 November 2026
 
 | Module / route | State | Auth and role boundary | Database writes / reads | PWA consumer or activation seam | Verification owner |
 |---|---|---|---|---|---|
 | `GET /api/v1/health` | LIVE | Operational endpoint; no user session | No product tables; no I/O | Deployment liveness probe only | health route smoke |
 | `GET /api/v1/readyz` | LIVE | Operational endpoint; no user session | Reads PostgreSQL connectivity and migration state | Deployment readiness probe only | readiness + migration CI |
-| `GET /api/v1/auth/session` | LIVE / PILOT-BLOCKED | Resolves an optional bearer session; expiry/revocation policy remains a pilot gate | Reads `auth_session` only; the session row mirrors identity and verification fields, with no `users` join | `api_client.getSession()`; API base remains guarded/off by default | auth route/repository tests |
+| `GET /api/v1/auth/session` | LIVE / PILOT-BLOCKED | Resolves an optional bearer session; expiry/revocation policy remains a pilot gate | Reads `auth_session` for the bearer and `users` for the account's current grants | `api_client.getSession()`; API base remains guarded/off by default | auth route/repository tests |
 | `POST /api/v1/auth/logout` | LIVE / PILOT-BLOCKED | Optional bearer; current session is server-resolved. No request body/query; clients cannot select `sessionId`, `userId` or `token` | Live bearer lookup reads `auth_session`; live logout updates only the resolved row's `revoked_at`. No sibling/global revocation | B2-A explicit Profile/Settings and B2-B1 already-owned Guest/actual full-onboarding root abandon use `api_client.logoutSession()` through the shared server-first coordinator. B2-B2 R1 uses `api_client.revokeUnacceptedSession()` only for a client-observed late OTP bearer; lost-response/failed-cleanup guarantees and account switch remain deferred | auth HTTP/repository tests; client logout/API/bootstrap/Profile/Settings smokes |
-| `POST /api/v1/auth/otp/request` | LIVE / PILOT-BLOCKED | Public request; unthrottled and without a production delivery provider | Writes hashed codes to `auth_otp` | guarded auth cutover; dev response may include `devCode` only in dev mode | OTP request tests + auth hardening issue owner |
+| `POST /api/v1/auth/otp/request` | LIVE / PILOT-BLOCKED | Public request; per-phone resend pause and hourly caps per phone and per source address (`429 OTP_RATE_LIMITED` + `Retry-After`, BD-AUTH-HARDEN-01 #824 / #1144); on a public stand (`PUBLIC_EXPOSURE=true`, BD-STAND-PUBLIC-01 #1124 / #1134) both OTP routes answer `403 OTP_DISABLED`; still no production delivery provider | Writes hashed codes to `auth_otp` | guarded auth cutover; dev response may include `devCode` only in dev mode | OTP request tests + auth hardening issue owner |
 | `POST /api/v1/auth/otp/verify` | LIVE / PILOT-BLOCKED | Public verification; attempt cap enforced; final session lifecycle remains a pilot gate | Reads the latest live `auth_otp` and commits its attempt increment before the success transaction. On a correct code, one transaction consumes the OTP, upserts/verifies `users` and inserts `auth_session`; the separate attempt count therefore persists on failed verification | guarded auth/token cutover | OTP concurrency + session tests |
-| `GET /api/v1/orders` | LIVE | Public created-order read; optional viewer session only affects ownership projection | Reads `orders` | guarded `mock_api.listFeedPosts()` seam; API base off by default | orders route + API client smoke |
-| `POST /api/v1/orders` | LIVE / PILOT-BLOCKED | Requires a live authenticated session; `phone_verified` and passenger-role enforcement remain pilot gates | Writes `orders` | guarded order-create seam; local fallback remains active while API base is off | orders route/validation tests |
-| `PATCH /api/v1/orders/:orderId` | LIVE | Authenticated order owner with a granted, active passenger role. Only an open order: `CREATED` with no assignment, else `409 ORDER_NOT_EDITABLE`. The body may carry the price, the time and the comment (the same limits as create); the route is not editable and naming it is a `400` | Locks `orders`; writes `orders` and `offers` in one transaction. A price change rejects the open offers (`rejected_by = passenger_edit`); a time or comment change keeps them and stamps `offers.previous_terms_at`; a request that changes nothing writes nothing. A new price without a label gets a label for that price; a new comment replaces the snapshot's copy too (#1188, migration `0016`, which `/readyz` requires) | none yet — the PWA order form has no edit mode | order-edit flow tests + terms-change unit tests |
-| `POST /api/v1/orders/:orderId/cancel` | LIVE | Authenticated order owner with a granted, active passenger role. Only an order with no driver, else `409 ORDER_NOT_CANCELABLE`; a repeat answers `200` | Locks `orders`; `CREATED -> CANCELED` and the open offers rejected (`rejected_by = passenger_cancel`) in one transaction (#1049) | guarded `cancelOrderOnBackend()` seam on `/responses` | order-lifecycle flow tests |
-| `POST /api/v1/matching/offers` | LIVE / PILOT-BLOCKED | Requires a live session of a granted, active driver with a verified phone and blocks self-offers; line readiness is not enforced yet (#830) | Locks `orders`; upserts `offers` transactionally. One offer per order and driver: a repeated request gives a still-open offer (`sent`, or `withdrawn` being re-sent) the details it carries — a revised bid replaces the first (#1176); details it omits and the original `expires_at` are kept; a terminal offer is untouched; after `/select` the order is no longer `CREATED`, so a revision is `409 ORDER_NOT_OPEN`. A price, when given, is above zero. One terminal offer may be sent again: one rejected because the passenger changed the order's price (#1188) — a new bid with this request's price and message and a fresh `expires_at`; any re-send clears `previous_terms_at` | guarded driver-offer seam | matching transaction/concurrency tests |
-| `GET /api/v1/matching/offers?orderId=…` | LIVE | Authenticated order owner only | Reads `orders`, `offers` | guarded passenger responses seam | matching ownership tests |
-| `POST /api/v1/matching/select` | LIVE / PILOT-BLOCKED | Authenticated order owner only; rejects self-selection; body identity is `{orderId, driverId}` where `driverId` is the server driver UUID returned by the selected offer | Locks/writes `orders`, `offers`, `assignment`, `rides` in one transaction | guarded select/handoff seam; `responseId` / `offer.id` are not select inputs | matching race + ride-bootstrap tests |
-| `GET /api/v1/ride-state/active` | LIVE | Authenticated; inherently scoped to the caller | Reads `rides`: the caller's own non-terminal rides as `{ tripId, status, role }`, newest first, at most 5; `?role=driver|passenger` narrows to that side before the limit. Discovery only — the ride body stays behind the gated read below | driver resume seam (`driver_current_trip.js`, when the device holds no record of the ride — #1174) | own/other/anonymous, terminal exclusion |
+| `POST /api/v1/auth/telegram` | LIVE / PILOT-BLOCKED | Public Mini App sign-in (#1127, #1163). The JSON body is `{ "initData": "…" }`. Its only field is a required string of 1–4096 characters holding the raw Mini App value. Checks signature, age, replay and per-IP/per-Telegram-ID limits. Only an account already linked through a shared contact can sign in (`403 PHONE_REQUIRED` otherwise) | Records `auth_telegram_attempts`, reads `telegram_identities` and `users`, may fill the account's first name and inserts an `auth_session`. Same-account, same-method replacement can revoke the presented session | Mini App client (#1126). Bot contact intake uses the separately configured Telegram webhook | `server/test/auth-telegram.test.mjs`, `telegram-init-data.test.mjs` |
+| `PUT /api/v1/auth/session/active-role` | LIVE | The session and account must both have a verified phone (`403 PHONE_NOT_VERIFIED`). The requested role must be granted (`403 ROLE_NOT_GRANTED`). The bearer stays valid (#1077) | Updates `auth_session.active_role` and `users.active_role` as needed in one transaction | profile role switch (#1080) | auth active-role tests |
+| `GET /api/v1/drivers/enrollment` | LIVE | A signed-in applicant needs a verified phone (`403 PHONE_NOT_VERIFIED`) | Reads the applicant's enrollment and current account grants | onboarding driver application (#1079) | `server/test/driver-enrollment-flow.test.mjs` |
+| `POST /api/v1/drivers/enrollment` | LIVE | The same verified-phone requirement applies. Accepts an absent body or `{}` and no query parameters. Operator decisions use `npm run ops:driver` (#1074) | May create a `driver_enrollments` row and grant the driver role when auto-approval is configured | onboarding driver application (#1079) | `server/test/driver-enrollment-flow.test.mjs` |
+| `GET /api/v1/orders` | LIVE | A signed-in viewer is required (`401 UNAUTHENTICATED` otherwise). Owners see the exact order projection. Other viewers receive the public projection | Reads `orders` | guarded `mock_api.listFeedPosts()` seam; API base off by default | orders route + API client smoke |
+| `POST /api/v1/orders` | LIVE / PILOT-BLOCKED | Requires a verified phone and a granted, active passenger role (`403 PASSENGER_ROLE_REQUIRED`). The server checks authority in the insert transaction | Writes `orders` with the authenticated passenger as owner | guarded order-create seam; local fallback remains active while API base is off | orders route/validation tests |
+| `PATCH /api/v1/orders/:orderId` | LIVE | Requires a verified phone and a granted, active passenger role (`403 PASSENGER_ROLE_REQUIRED`). Another passenger's order returns `403 FORBIDDEN`. Only an open order: `CREATED` with no assignment, else `409 ORDER_NOT_EDITABLE`. The body may carry the price, the time and the comment (the same limits as create); the route is not editable and naming it is a `400` | Locks `orders`; writes `orders` and `offers` in one transaction. A price change rejects the open offers (`rejected_by = passenger_edit`); a time or comment change keeps them and stamps `offers.previous_terms_at`; a request that changes nothing writes nothing. A new price without a label gets a label for that price; a new comment replaces the snapshot's copy too (#1188, migration `0016`, which `/readyz` requires) | the owner's PWA order form calls `updateOwnOrderTerms()` | order-edit flow tests + terms-change unit tests |
+| `POST /api/v1/orders/:orderId/cancel` | LIVE | Requires a verified phone and a granted, active passenger role (`403 PASSENGER_ROLE_REQUIRED`). Another passenger's order returns `403 FORBIDDEN`. An existing assignment returns `409 ORDER_NOT_CANCELABLE`. Repeating this route's own cancellation returns `200`. After assignment, cancellation goes through ride status (#1051) | Locks `orders`; `CREATED -> CANCELED` and the open offers rejected (`rejected_by = passenger_cancel`) in one transaction (#1049) | guarded `cancelOrderOnBackend()` seam on `/responses` | order-lifecycle flow tests |
+| `GET /api/v1/places` | LIVE | Public catalog, no session, no DB read (BD-ORDERS-PUBLIC-PLACES-01, #1160 / #1161) | None (static domain list) | route picker quick buttons / map markers | `server/test/public-places.test.mjs` |
+| `POST /api/v1/matching/offers` | LIVE / PILOT-BLOCKED | Requires a verified phone and a granted, active driver role (`403 DRIVER_ROLE_REQUIRED`). Self-offers are refused. Line readiness remains a pilot gate (#830) | Locks `orders`; upserts `offers` transactionally. One offer per order and driver: a repeated request gives a still-open offer (`sent`, or `withdrawn` being re-sent) the details it carries — a revised bid replaces the first (#1176); details it omits and the original `expires_at` are kept; a terminal offer is untouched; after `/select` the order is no longer `CREATED`, so a revision is `409 ORDER_NOT_OPEN`. A price, when given, is above zero. One terminal offer may be sent again: one rejected because the passenger changed the order's price (#1188) — a new bid with this request's price and message and a fresh `expires_at`; any re-send clears `previous_terms_at` | guarded driver-offer seam | matching transaction/concurrency tests |
+| `GET /api/v1/matching/offers?orderId=…` | LIVE | Order owner with a verified phone and a granted, active passenger role | Reads `orders`, `offers` and recovery linkage for accepted orders | guarded passenger responses seam | matching ownership tests |
+| `POST /api/v1/matching/select` | LIVE / PILOT-BLOCKED | Order owner with a verified phone and a granted, active passenger role. The selected driver must still hold the driver grant. Self-selection is refused. Body identity is `{orderId, driverId}` where `driverId` is the server driver UUID returned by the selected offer | Locks/writes `orders`, `offers`, `assignment`, `rides` in one transaction | guarded select/handoff seam; `responseId` / `offer.id` are not select inputs | matching race + ride-bootstrap tests |
+| `GET /api/v1/ride-state/active` | LIVE | Authenticated; inherently scoped to the caller | Reads `rides`: the caller's own non-terminal rides as `{ tripId, status, role }`, newest first, at most 5; `?role=driver` or `?role=passenger` narrows to that side before the limit. Discovery only — the ride body stays behind the gated read below | driver resume seam (`driver_current_trip.js`, when the device holds no record of the ride — #1174) | own/other/anonymous, terminal exclusion |
 | `GET /api/v1/ride-state/rides/:tripId` | LIVE | Authenticated ride participant only | Reads `rides` | guarded active-ride read seam | ride participant tests + enum parity |
-| `PATCH /api/v1/ride-state/rides/:tripId/status` | LIVE | Authenticated ride participant only | Locks/updates `rides`; appends `ride_events` in one transaction | guarded active-ride write seam | terminal-freeze/idempotency + enum parity tests |
+| `PATCH /api/v1/ride-state/rides/:tripId/status` | LIVE | Authenticated ride participant only | On an accepted status change, updates the locked `rides` row and writes one `ride_events` row and one `notification_outbox` row in the same transaction. An idempotent repeat adds neither row | guarded active-ride write seam | terminal-freeze/idempotency + enum parity tests |
 | `GET /api/v1/realtime/poll?tripId=…&since=…` | LIVE (polling) | Authenticated ride participant only | Reads `rides`, cursor-ordered `ride_events` | guarded self-clearing poll seam; WebSocket/SSE push remains dark | realtime cursor/participant tests + client smoke |
 | `GET /api/v1/history` | LIVE | Authenticated viewer; query is scoped to viewer identity | Reads `ride_history` view | guarded history seam; local history fallback remains while API base is off | history viewer-scope tests |
 | `POST /api/v1/history/receipts` | LIVE | Authenticated ride driver only; completed ride only; write-once | Reads `rides`; inserts/reads `receipts` | guarded receipt seam | completed/driver/write-once tests |
-| `GET /api/v1/chat/messages?chatId=…` | LIVE persistence / PILOT-BLOCKED | No authenticated participant check | Reads `messages` | guarded chat seam must stay off for pilot until authorization lands | chat route tests + chat-auth issue owner |
-| `POST /api/v1/chat/messages` | LIVE persistence / PILOT-BLOCKED | No authenticated participant check; `senderRole` is request-supplied | Inserts/deduplicates `messages` | guarded chat seam must stay off for pilot until authorization lands | chat idempotency tests + chat-auth issue owner |
+| `GET /api/v1/chat/messages?chatId=…` | LIVE | Authenticated ride participant only (BD-CHAT-AUTH-01, #825 / #1151): `chatId` must be `trip-<tripId>` of a real `rides` row; no session → `401`; unknown thread and someone else's thread → the same `404 CHAT_NOT_FOUND` | Reads `rides`, `messages` | PWA chat seam: on a live backend only a ride's thread is a server chat (#1155); `response-…`/`demo` threads stay local | `server/test/chat-flow.test.mjs` + client smoke |
+| `POST /api/v1/chat/messages` | LIVE | Authenticated ride participant only; sender role is derived from the session's place in the ride (`senderRole` in the body is accepted and ignored); a terminal ride rejects a new message with `409 CHAT_CLOSED`. Replaying the sender's stored `clientMsgId` in the same thread returns the original message, including on a terminal ride. Limit of 30 new messages/min per sender and thread (`429 CHAT_RATE_LIMITED` + `Retry-After`) | Locks the ride status and the thread-sender pair; inserts/deduplicates `messages` by `clientMsgId` | same seam as the read route | `server/test/chat-flow.test.mjs` (participant, terminal, rate-limit, idempotent re-send) |
 | `ALL /api/v1/availability/*` | DARK | No pilot contract | None; catch-all returns `501 NOT_IMPLEMENTED` | no activation | future availability track (outside #820 pilot) |
 | `ALL /api/v1/route-price/*` | DARK | No pilot contract | None; catch-all returns `501 NOT_IMPLEMENTED` | no activation | future route-price track (outside #820 pilot) |
-| `ALL /api/v1/notifications/*` | DARK | No pilot contract | None; catch-all returns `501 NOT_IMPLEMENTED` | no activation | future notifications track (outside #820 pilot) |
+| `ALL /api/v1/notifications/*` | DARK | No pilot contract | The HTTP catch-all returns `501 NOT_IMPLEMENTED` and performs no writes. The Ride status transaction supplies the source ledger (`0004_notification_outbox.sql`, #944) | Worker claim, lease and retry are tracked in #948. Inbox projection and delivery remain inactive | `server/test/notification-outbox-flow.test.mjs` |
 | `ALL /api/v1/safety/*` | DARK | No pilot contract | None; catch-all returns `501 NOT_IMPLEMENTED` | no activation | future safety track (outside #820 pilot) |
 | `GET /metrics` | DARK | Operational policy not frozen | None; returns `501 NOT_IMPLEMENTED` | no activation | observability follow-up |
+
+This matrix reconciles #949 against `main@53d1f7f78236`. Chat access is scoped
+to ride participants (#825). The select and recovery server checks shipped in
+#934, #936 and #938. The Passenger Ride read shipped in #940. Issue #947 owns
+the remaining select-side PWA work. Ride transitions write the notification
+outbox (#944). The notifications HTTP surface remains DARK.
 
 Current-session logout returns `200 {"ok":true}` for live, absent, unknown,
 expired and already-revoked bearers, including concurrent deletion after resolve.
@@ -227,11 +248,24 @@ change the live route.
 
 ### Matching select ACK handoff authority
 
-**Status: Contract-only target (BD-RIDE-SELECT-ACK-AUTHORITY-01A, #931);
-current PWA runtime gap; no route, server, schema, activation, or deployment
-change.** The preceding identity gate remains shipped. This newer contract
-defines how a later, separately authorized PWA slice must consume the already
-live select acknowledgement instead of reconstructing a second local Ride.
+**Status (reconciled 2026-11-30, #949): the server-side gates of this contract
+are shipped; the Passenger select-consumption follow-up (#947) is the remaining
+gap.** BD-RIDE-SELECT-ACK-AUTHORITY-01A (#931) froze the contract; since then:
+
+- #934 shipped the complete direct conflict-Ride coherence gate under the
+  conflict-row lock (`domain/select-conflict-ride.js`, rolled back on failure);
+- #936 shipped PostgreSQL timestamp-precision preservation for that gate;
+- #938 shipped the authoritative recovery acceptance/linkage invariant on every
+  recovery path (`domain/select-recovery-linkage.js`);
+- #940 shipped the authoritative-first Passenger Ride read/hydration and
+  terminal reconciliation;
+- #947 (`BD-RIDE-SELECT-ACK-AUTHORITY-01B-B`) remains open: the select-side PWA
+  ACK / `409` / `5xx` / transport-ambiguity reconciliation in `responses.js`
+  (outcome, revisit, stable negative board).
+
+The paragraphs below are the frozen contract; where they describe a server
+gate as "required" or "not implemented", read them as the acceptance criteria
+that #934/#936/#938 now satisfy.
 
 - **Exact success envelope:** `POST /api/v1/matching/select` returns
   `{ order, offer, assignment, ride }`. A coherent 2xx ACK requires non-array
@@ -440,16 +474,17 @@ live select acknowledgement instead of reconstructing a second local Ride.
 - **Backend-off preservation:** the local prototype keeps its exact-response ->
   local order accept -> pure Ride seed -> local Ride persistence chain. This
   contract does not make those stores server authority or remove the fallback.
-- **Runtime status:** `public/src/screens/responses.js` currently discards the
-  successful envelope, reconstructs a same-device local Ride, and lets a
-  post-API local pin mismatch block navigation. Without that local success
+- **Runtime status at the October #949 review:** the server gates are live (#934, #936,
+  #938) and the passenger Ride read is authoritative-first (#940). What is
+  still open is the select seam itself (#947): `public/src/screens/responses.js`
+  still discards the successful envelope, reconstructs a same-device local Ride,
+  and lets a post-API local pin mismatch block navigation. Without that local success
   chain, a later `/responses` visit currently rereads a stale local `CREATED`
   order, filters the accepted server offer out of the selectable board, and has
-  no local Ride handoff, so it can render a false empty state. In addition,
-  `active_ride_passenger.js` chooses terminal renderers before starting the
-  participant read, and its merge path preserves demo vehicle/payment/chat
-  sections that the focused Ride serializer omits. These are explicitly
-  recorded gates for the separately authorized
+  no local Ride handoff, so it can render a false empty state. (The
+  `active_ride_passenger.js` terminal-renderer-before-read and demo-section
+  merge gaps named in the original contract were closed by #940.) These are the
+  explicitly recorded gates for the separately authorized
   `BD-RIDE-SELECT-ACK-AUTHORITY-01B — Consume authoritative select ACK in Passenger PWA`;
   01B must also wait for two separately authorized server-side gates: the
   complete direct conflict-Ride invariant (persisted
@@ -476,8 +511,10 @@ live select acknowledgement instead of reconstructing a second local Ride.
   participant GET cannot resurrect a neutralized ACK value. Recovery cases must
   include an authoritative owner order
   still in `CREATED` and coherent linkage/lifecycle with stale
-  passenger/driver/route/fare snapshots. None of these runtime/backend changes
-  is implemented or activated by this documentation change.
+  passenger/driver/route/fare snapshots. Of these, the two server gates and
+  their focused coverage are merged (#934, #936, #938); the `/responses`
+  revisit, HTTP 5xx reconciliation and pre-commit negative-read race coverage
+  belong to #947 and are not yet implemented.
 
 ### Ride transition authority - NO_SHOW
 
@@ -506,7 +543,7 @@ This is a contract-only staging-pilot rule. It does not activate the PWA backend
 | **BD-AUTH-HARDEN-01** (#824) | Baseline + staging | OTP delivery, per-phone/IP throttling and no-code-echo policy are tested. |
 | **BD-AUTH-SESSION-01** (#829) | Auth hardening | Session transport, expiry, rotation and revocation are frozen and tested. |
 | **BD-AUTH-POLICY-01** (#830) | Session lifecycle | Granted roles and minimum driver readiness are server-enforced. |
-| **BD-CHAT-AUTH-01** (#825) | Session + role policy | Sender identity is session-derived and limited to order/ride participants. |
+| **BD-CHAT-AUTH-01** (#825) — **done** (#1151, #1155) | Session + role policy | Ride participation determines sender identity. Terminal rides reject new messages. Stored retries are idempotent. The rate limit applies per sender and thread. |
 | **BD-API-IDEMPOTENCY-01** (#826) | Frozen endpoint contracts | Mutation retries and concurrency preserve exactly-once/write-once invariants. |
 | **BD-E2E-MULTIDEVICE-01** (#831) | Auth, policy, chat and idempotency | Two sessions complete the PostgreSQL 16 vertical slice. |
 | **BD-OBS-PILOT-01** (#827) | Staging + vertical slice | Redacted logs, metrics, alerts, backup/restore and rollback are rehearsed. |
@@ -531,13 +568,15 @@ The route-owned machine-code inventory below is descriptive of the existing rout
 | Boundary | Current success envelope(s) | Current machine codes |
 |---|---|---|
 | Operational health/readiness | `{ status, service }`, `{ status, db }` (including readiness HTTP 503) | None; `/readyz` failure intentionally bypasses the product problem object |
-| Auth/session | `{ user }`, `{ ok, expiresInSeconds, devCode? }`, `{ token, user }`, `{ ok: true }` | `SESSION_LOOKUP_FAILED`, `SESSION_REVOKE_FAILED`, `INVALID_PHONE`, `OTP_INVALID`, `OTP_LOCKED`, plus uniform `VALIDATION` |
-| Orders | `{ items }`, `{ order }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, plus uniform `VALIDATION` |
-| Matching/offers/select | `{ offer }`, `{ items }`, `{ order, offer, assignment, ride }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `ORDER_NOT_FOUND`, `CANNOT_OFFER_OWN_ORDER`, `ORDER_NOT_OPEN`, `FORBIDDEN`, `CANNOT_SELECT_SELF`, `OFFER_NOT_FOUND`, plus uniform `VALIDATION` |
-| Ride state | `{ ride }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `RIDE_NOT_FOUND`, `FORBIDDEN`, `INVALID_STATUS`, `RIDE_TERMINAL`, plus uniform `VALIDATION` |
+| Auth/session | `{ user }`, `{ ok, expiresInSeconds, devCode? }`, `{ token, user }`, `{ ok: true }` | `503 SESSION_LOOKUP_FAILED`, `503 SESSION_REVOKE_FAILED`. OTP: `400 INVALID_PHONE`, `401 OTP_INVALID`, `403 OTP_DISABLED` (public stand), `429 OTP_RATE_LIMITED`, `429 OTP_LOCKED`, `503 SESSION_REPLACEMENT_FAILED` (verify). `OTP_RATE_LIMITED` and the hourly failed-check limit for `OTP_LOCKED` include `Retry-After` and `retryAfterSeconds`. The per-code `OTP_LOCKED` has no retry hint. Role switch: `401 UNAUTHENTICATED`, `403 PHONE_NOT_VERIFIED`, `403 ROLE_NOT_GRANTED`, `503 ROLE_SWITCH_FAILED`. Input errors use `VALIDATION` |
+| Telegram sign-in | `{ token, user }` | `400 VALIDATION`, `400 TELEGRAM_NO_USER`, `401 TELEGRAM_INVALID`, `401 TELEGRAM_EXPIRED`, `403 PHONE_REQUIRED`, `403 TELEGRAM_REVOKED`, `409 TELEGRAM_REPLAYED`, `429 TELEGRAM_RATE_LIMITED` (with `Retry-After` and `retryAfterSeconds`), `503 TELEGRAM_DISABLED`, `503 SESSION_REPLACEMENT_FAILED` |
+| Driver enrollment | `{ enrollment, roles }` | `401 UNAUTHENTICATED`, `403 PHONE_NOT_VERIFIED`, `503 SESSION_LOOKUP_FAILED`. POST also returns `400 VALIDATION` or `409 ENROLLMENT_STATE_CONFLICT` |
+| Orders | `{ items }`, `{ order }` | `401 UNAUTHENTICATED`, `503 SESSION_LOOKUP_FAILED`. Writes: `403 PASSENGER_ROLE_REQUIRED`, retryable `503 AUTHORITY_LOOKUP_FAILED` on account-authority read failure. Create: `400 UNKNOWN_PLACE`, `409 ORDER_LIMIT`. Edit/cancel: `404 ORDER_NOT_FOUND`, `403 FORBIDDEN` for another owner's order, `409 ORDER_NOT_EDITABLE` (edit) or `409 ORDER_NOT_CANCELABLE` (cancel). Input errors use `VALIDATION` |
+| Matching/offers/select | `{ offer }`, `{ items }`, `{ order, offer, assignment, ride }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `AUTHORITY_LOOKUP_FAILED` (retryable 503), `ORDER_NOT_FOUND`, `ORDER_NOT_OPEN`, `VALIDATION`. Submit offer: `DRIVER_ROLE_REQUIRED`, `CANNOT_OFFER_OWN_ORDER`, `VEHICLE_PLATE_REQUIRED`, `VEHICLE_PLATE_INVALID`. List/select: `PASSENGER_ROLE_REQUIRED` or `FORBIDDEN`. List: `RIDE_RECOVERY_UNVERIFIED`. Select: `CANNOT_SELECT_SELF`, `OFFER_NOT_FOUND`, `DRIVER_NOT_ELIGIBLE` |
+| Ride state | `{ items }` (discovery), `{ ride }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `RIDE_NOT_FOUND`, `FORBIDDEN`, `RIDE_RECOVERY_UNVERIFIED`, `INVALID_STATUS`, `INVALID_CANCEL_METADATA`, `CANCEL_REASON_REQUIRED`, `INVALID_CANCEL_REASON`, `RIDE_ROLE_FORBIDDEN`, `RIDE_TRANSITION_NOT_ALLOWED`, `RIDE_TERMINAL`, `ORDER_LIFECYCLE_MISMATCH`, `VALIDATION` |
 | Realtime poll | `{ tripId, status, events, cursor }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `RIDE_NOT_FOUND`, `FORBIDDEN`, `VALIDATION` |
-| Chat | `{ items }`, `{ message }` | `INTERNAL`, plus uniform `VALIDATION`; authentication/participant errors do not exist yet and are a pilot blocker |
-| History/receipts | `{ items }`, `{ receipt }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `RIDE_NOT_FOUND`, `FORBIDDEN`, `RIDE_NOT_COMPLETED`, plus uniform `VALIDATION` |
+| Chat | `{ items }`, `{ message }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `CHAT_NOT_FOUND`, `CHAT_CLOSED`, `CHAT_RATE_LIMITED` (with `Retry-After`), `INTERNAL`, plus uniform `VALIDATION` |
+| History/receipts | `{ items }`, `{ receipt }` | `SESSION_LOOKUP_FAILED`, `UNAUTHENTICATED`, `RIDE_NOT_FOUND`, `FORBIDDEN`, `RIDE_NOT_COMPLETED`, `RECEIPT_FARE_UNKNOWN`, plus uniform `VALIDATION` |
 | Dark routes | problem object | `NOT_IMPLEMENTED` |
 | Uniform server fallback | problem object | `VALIDATION`, `NOT_FOUND`, `INTERNAL`, `BAD_REQUEST`; other non-validation 4xx preserve Fastify `err.code`, including `FST_ERR_CTP_EMPTY_JSON_BODY` and `FST_ERR_CTP_INVALID_JSON_BODY` |
 | Client-only transport | n/a | `BACKEND_DISABLED`, `NETWORK`, `ABORTED`, `HTTP_<status>`, `UNKNOWN` |
