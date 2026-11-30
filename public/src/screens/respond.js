@@ -6,6 +6,7 @@ import { isBackendEnabled } from '../api_config.js';
 import { roleGateCode, ROLE_GATE_TEXT, PROFILE_CTA_LABEL, DRIVER_ROLE_REQUIRED } from '../role_gate.js';
 import { loadResource } from '../data_layer.js';
 import { resolveActiveGarageVehicle } from '../garage.js';
+import { ownOfferOnPost } from '../response_store.js';
 
 const RESPOND_KEY    = 'bazardrive.respond.v1';
 const RESPONSES_KEY  = 'bazardrive.responses.v1';
@@ -43,6 +44,18 @@ export function liveOfferMessage(timingKey, text, scheduled) {
   return [timing ? timing.line : '', typeof text === 'string' ? text.trim() : ''].filter(Boolean).join('\n');
 }
 
+// The inverse, for an offer stored before `messageText` existed: the driver's own text out of a
+// composed live message — the message minus a leading generated timing line, if it has one.
+// Exact lines only; anything else is the driver's text and is returned whole.
+export function liveOfferText(message) {
+  const full = typeof message === 'string' ? message.trim() : '';
+  for (const { line } of LIVE_TIMING_OPTIONS) {
+    if (full === line) return '';
+    if (full.startsWith(`${line}\n`)) return full.slice(line.length + 1).trim();
+  }
+  return full;
+}
+
 // The active garage vehicle's own colour ('' when unset), never a placeholder.
 function realVehicleColor(u) {
   const active = resolveActiveGarageVehicle(u);
@@ -75,6 +88,12 @@ function saveResponseToMap(data) {
     next[data.id] = data;
     localStorage.setItem(RESPONSES_KEY, JSON.stringify(next));
   } catch {}
+}
+
+function formatOfferPrice(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 'без цены';
+  try { return `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(n)} ₽`; } catch { return `${n} ₽`; }
 }
 
 function getDefaultMessage(vehicle) {
@@ -396,7 +415,23 @@ function renderPassengerRide(root, post) {
   const liveOffer = isBackendEnabled() && post.canonical === 'ride_order' && Boolean(post.orderId);
   const scheduled = post.scheduledMode === 'later';
   const realColor = liveOffer ? realVehicleColor(u) : '';
-  const defaultMessage = liveOffer ? '' : getDefaultMessage(vehicle);
+  // #1176 — the driver's own offer already sent for this post from this device. The form then
+  // opens as an EDIT of it (its price, timing and text), and says so, instead of a blank form
+  // that silently replaced or — on a backend — was silently ignored.
+  // #1188 — an offer the owner's new price rejected is not edited: the driver makes a fresh bid from
+  // the order's current price. One made before a new time or comment is still an edit, and says so.
+  const ownOffer = ownOfferOnPost(post);
+  const offerStanding = ownOffer ? ownOffer.standing : null;
+  const rejectedOffer = offerStanding === 'price-changed' ? ownOffer.offer : null;
+  const existingOffer = ownOffer && !rejectedOffer ? ownOffer.offer : null;
+  // An offer saved before `messageText` existed has only the composed `message`: recover the
+  // driver's text from it, so a price-only revision cannot erase what they wrote (Codex P2 on #1195).
+  const existingText = existingOffer
+    ? (typeof existingOffer.messageText === 'string' ? existingOffer.messageText
+      : (liveOffer ? liveOfferText(existingOffer.message) : existingOffer.message || ''))
+    : null;
+  const defaultMessage = existingText ?? (liveOffer ? '' : getDefaultMessage(vehicle));
+  const submitText = existingOffer ? 'Изменить предложение' : 'Отправить отклик';
 
   const passengerName = post.author || 'Пассажир';
   const passengerInitials = initial(passengerName);
@@ -416,10 +451,13 @@ function renderPassengerRide(root, post) {
   // decimal separator (763.5 ₽ → 7635). Backend OFF keeps the label parse.
   const numericPrice = liveOffer && Number.isFinite(post.priceValue) ? post.priceValue : parsedPrice;
   const orderPrice = Number.isFinite(numericPrice) && numericPrice > 0 ? numericPrice : null;
-  const initialPrice = orderPrice ?? (liveOffer ? '' : DEFAULT_PASSENGER_PRICE);
+  const initialPrice = existingOffer ? existingOffer.driverPrice
+    : (orderPrice ?? (liveOffer ? '' : DEFAULT_PASSENGER_PRICE));
   const priceChips = liveOffer ? livePriceChips(orderPrice) : PRICE_CHIPS;
   const timingOptions = liveOffer ? LIVE_TIMING_OPTIONS : TIMING_OPTIONS;
   const showTiming = !liveOffer || scheduled;
+  const initialTiming = existingOffer && timingOptions.some((t) => t.key === existingOffer.pickupTiming)
+    ? existingOffer.pickupTiming : timingOptions[0].key;
   const vehicleMeta = liveOffer
     ? escapeHtml(realColor)
     : (vehicle ? `${escapeHtml(vehicle.color)} · ${vehicle.seats} места · ${escapeHtml(vehicle.features)}` : '');
@@ -429,9 +467,26 @@ function renderPassengerRide(root, post) {
     : '';
 
   root.innerHTML = `
-    ${renderTopbar('Ответ на заявку')}
+    ${renderTopbar(existingOffer ? 'Ваше предложение' : 'Ответ на заявку')}
 
     <div class="bd-scroll respond__body" id="respond-body">
+
+      ${existingOffer ? `
+      <div class="bd-alert info respond__existing" id="respond-existing" role="status">
+        ${INFO_SVG}
+        <p class="respond__info-text">
+          ${offerStanding === 'terms-changed'
+            ? `Пассажир изменил время или комментарий после вашего отклика (${escapeHtml(formatOfferPrice(existingOffer.driverPrice))}). Проверьте условия и отправьте предложение снова — пассажир увидит, что оно для новых условий.`
+            : `Вы уже откликнулись: ${escapeHtml(formatOfferPrice(existingOffer.driverPrice))}. Измените цену или сообщение и отправьте — пассажир увидит новое предложение вместо прежнего.`}
+        </p>
+      </div>` : ''}
+      ${rejectedOffer ? `
+      <div class="bd-alert info respond__existing" id="respond-existing" role="status">
+        ${INFO_SVG}
+        <p class="respond__info-text">
+          Пассажир изменил цену — ваш прежний отклик (${escapeHtml(formatOfferPrice(rejectedOffer.driverPrice))}) отклонён. Предложите снова.
+        </p>
+      </div>` : ''}
 
       <div class="bd-card respond__passenger-card">
         <div class="respond__passenger-header">
@@ -481,7 +536,7 @@ function renderPassengerRide(root, post) {
           <div class="respond__chips" role="group" aria-label="Время подачи" id="timing-chips">
             ${timingOptions.map((t, i) => `
               <button type="button"
-                      class="respond-chip${i === 0 ? ' active' : ''}"
+                      class="respond-chip${t.key === initialTiming ? ' active' : ''}"
                       data-timing="${escapeHtml(t.key)}">${escapeHtml(t.label)}</button>
             `).join('')}
           </div>
@@ -551,16 +606,16 @@ function renderPassengerRide(root, post) {
               class="bd-btn primary respond__btn-submit" id="respond-submit"
               ${hasVehicle ? '' : 'disabled aria-disabled="true"'}>
         ${SEND_SVG}
-        <span class="respond__submit-label">${hasVehicle ? 'Отправить отклик' : 'Добавьте авто'}</span>
+        <span class="respond__submit-label">${hasVehicle ? submitText : 'Добавьте авто'}</span>
       </button>
     </div>
 
     <div class="respond__success" id="respond-success" hidden>
       <div class="respond__success-inner">
         <div class="respond__success-icon">${CHECK_SVG}</div>
-        <h2 class="respond__success-title">Отклик отправлен</h2>
+        <h2 class="respond__success-title">${existingOffer ? 'Предложение обновлено' : 'Отклик отправлен'}</h2>
         <p class="respond__success-body">
-          Пассажир увидит ваше предложение. Если он подтвердит, поездка появится в активных.
+          ${existingOffer ? 'Пассажир увидит новое предложение вместо прежнего.' : 'Пассажир увидит ваше предложение.'} Если он подтвердит, поездка появится в активных.
         </p>
         <div class="respond__success-actions">
           <button type="button" class="bd-btn primary respond__success-btn" id="respond-success-chat">
@@ -588,7 +643,7 @@ function renderPassengerRide(root, post) {
   const successEl  = root.querySelector('#respond-success');
   const backBtn    = root.querySelector('#respond-back');
 
-  let selectedTiming = 'at_time';
+  let selectedTiming = initialTiming;
 
   msgArea.addEventListener('input', () => {
     counter.textContent = `${msgArea.value.length} / ${MAX_MSG}`;
@@ -627,7 +682,7 @@ function renderPassengerRide(root, post) {
   function setLoading(on) {
     submitBtn.disabled = on;
     submitBtn.classList.toggle('loading', on);
-    submitLabel.textContent = on ? 'Отправляем…' : 'Отправить отклик';
+    submitLabel.textContent = on ? 'Отправляем…' : submitText;
   }
 
   // #784 driver handoff — after a LIVE offer (backend on + canonical ride order), the driver WAITS on
@@ -639,7 +694,7 @@ function renderPassengerRide(root, post) {
   function startOfferHandoffPoll(orderId) {
     const titleEl    = root.querySelector('.respond__success-title');
     const bodyTextEl = root.querySelector('.respond__success-body');
-    if (titleEl)    titleEl.textContent = 'Предложение отправлено';
+    if (titleEl)    titleEl.textContent = existingOffer ? 'Предложение обновлено' : 'Предложение отправлено';
     if (bodyTextEl) bodyTextEl.textContent = 'Ждём выбор пассажира…';
     if (offerPollId) return;
     offerPollId = setInterval(async () => {
@@ -688,6 +743,11 @@ function renderPassengerRide(root, post) {
     }
     if (!Number.isFinite(priceNum) || priceNum <= 0) {
       showError('Цена должна быть больше нуля');
+      priceInput.focus();
+      return;
+    }
+    if (priceNum > 1000000) {
+      showError('Слишком большая цена — укажите до 1 000 000 ₽');
       priceInput.focus();
       return;
     }
@@ -782,6 +842,9 @@ function renderPassengerRide(root, post) {
       driverPrice:  priceNum,
       pickupTiming: selectedTiming,
       message,
+      // The text as typed (a live offer's `message` also carries the timing line), so reopening
+      // the form to revise the offer does not double that line (#1176).
+      messageText:  msgArea.value.trim(),
       vehicleId:    vehicle.id,
       driverSnapshot,
       status:       'SENT',
@@ -796,7 +859,7 @@ function renderPassengerRide(root, post) {
     // either way (off-path + the /chat?responseId handoff rely on it).
     if (isBackendEnabled() && canonicalLink.orderId) {
       try {
-        await submitOfferToBackend({
+        const serverOffer = await submitOfferToBackend({
           orderId:    canonicalLink.orderId,
           driverName: driverSnapshot.name,
           car:        driverSnapshot.car,
@@ -807,6 +870,9 @@ function renderPassengerRide(root, post) {
           vehicleColor: carColor,
           vehiclePlate: pickStr(vehicle?.plate),
         });
+        // #1188 — the server's own time for this send: the order's edit stamps are compared with it
+        // (ownOfferOnPost), not with this device's clock before the request went out.
+        if (serverOffer && typeof serverOffer.updatedAt === 'string') response.serverSentAt = serverOffer.updatedAt;
       } catch (err) {
         setLoading(false);
         // BD-AUTH-POLICY-01B-C (K3-2): a passenger-mode (or ungranted) session is refused with

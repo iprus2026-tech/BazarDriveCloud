@@ -3,6 +3,7 @@ import { trapFocus } from '../overlay.js';
 import { escapeHtml } from '../util.js';
 import {
   getOrderById, listOrderOffers, selectOfferOnBackend, cancelOrderOnBackend, DEMO_RESPONSE_KIND, ORDER_NOT_CANCELABLE,
+  cancelOwnLocalOrder, isOwnLocalOrder,
 } from '../mock_api.js';
 import { buildRepeatRouteDraft, writeRepeatRouteDraft } from '../repeat_route.js';
 import { roleGateCode, ROLE_GATE_TEXT, PROFILE_CTA_LABEL, PASSENGER_ROLE_REQUIRED, DRIVER_NOT_ELIGIBLE } from '../role_gate.js';
@@ -34,6 +35,9 @@ const MOCK_REQUEST = {
   numericPrice: 950,
   note:        'Маленький чемодан',
 };
+
+// The honest «no price» copy, as on the order form's success card (order_map_draft.js).
+const NO_PRICE_LABEL = 'По договорённости';
 
 const MOCK_DRIVERS = [
   {
@@ -302,8 +306,10 @@ export function requestFromOrder(order, explicitOrderId = '') {
   // указан') and board-only fields (id/orderId/passengerId/status/time/
   // numericPrice) on top, so the derivation itself is never duplicated.
   const core = buildRideRequestContext(order);
-  const price = core.price || MOCK_REQUEST.price;
-  const numericPrice = Number(order.estimatedPrice) || MOCK_REQUEST.numericPrice;
+  // #1185 — an order published with no budget («Попутчик» with the field left empty) has no
+  // price of its own: say so instead of borrowing the demo request's 950 ₽.
+  const price = core.price || NO_PRICE_LABEL;
+  const numericPrice = Number(order.estimatedPrice) > 0 ? Number(order.estimatedPrice) : 0;
   return {
     id: String(order.id || MOCK_REQUEST.id),
     orderId: String(order.id || MOCK_REQUEST.orderId),
@@ -359,7 +365,9 @@ function loadResponsesForOrder(orderId) {
   return Object.values(map).filter((r) =>
     r && typeof r === 'object'
     && r.kind === 'passenger_response'
-    && String(r.orderId || '') === id);
+    && String(r.orderId || '') === id
+    // #1188 — an offer rejected by the owner's price change is not an offer any more.
+    && r.rejectedBy !== 'passenger_edit');
 }
 
 // BD-LIFE-05 — Build a flat, type-guarded driverSnapshot view of one stored
@@ -557,6 +565,8 @@ export function mapResponseToDriverCard(response, request, index) {
                   ? PICKUP_TIMING_RANK[response.pickupTiming] : 1,
     note:       core.note,
     isBest:     index === 0,
+    // #1188 — made before the owner changed the time or the comment (backend OFF).
+    previousTerms: Boolean(response && response.previousTermsAt),
   };
 }
 
@@ -678,7 +688,7 @@ function mapServerOfferToDriverCard(offer, request, index) {
   const value = Number(offer && offer.price);
   const price = Number.isFinite(value) && value > 0
     ? formatRub(value)
-    : (request.isFallback ? 'По договорённости' : (request.price || MOCK_REQUEST.price));
+    : (request.isFallback ? 'По договорённости' : (request.price || NO_PRICE_LABEL));
   // #1113 — the offer's car as separate fields; the plate is the server's masked form («А ••• ОР 77»)
   // before selection. The visible car line is built from those fields (the server's normalized
   // values); an offer from before the slice has no vehicle and keeps its own display line.
@@ -710,6 +720,8 @@ function mapServerOfferToDriverCard(offer, request, index) {
     etaRank:    1,
     note:       pickStr(offer && offer.message),
     isBest:     index === 0,
+    // #1188 — the owner changed the time or the comment after this offer was made.
+    previousTerms: Boolean(offer && offer.previousTermsAt),
   };
 }
 
@@ -808,12 +820,15 @@ function renderDriverCard(driver, selectedDriverId, declinedFlag) {
            </div>`
         : '');
 
-  const noteBlock = driver.note
+  const noteBlock = (driver.note
     ? `<div class="responses__driver-note">
          <span class="responses__driver-note-icon" aria-hidden="true">${QUOTE_SVG}</span>
          <span class="responses__driver-note-text">${escapeHtml(driver.note)}</span>
        </div>`
-    : '';
+    : '')
+    // #1188 — an offer made before the owner changed the time or the comment stays selectable;
+    // the passenger is told what it answered.
+    + (driver.previousTerms ? '<p class="responses__driver-previous-terms">Отклик на прежние условия — время или комментарий заказа с тех пор изменились.</p>' : '');
 
   let actionsBlock;
   if (isDeclined) {
@@ -1027,7 +1042,7 @@ function renderResponsesFooter({ retry = false } = {}) {
       ${primary}
       <button type="button" class="bd-btn responses__cta responses__cta--secondary" id="responses-map">
         ${PENCIL_SVG}
-        <span>Изменить заказ</span>
+        <span>Новый заказ</span>
       </button>
     </div>`;
 }
@@ -1052,10 +1067,14 @@ function renderRoleGateState() {
     </div>`;
 }
 
-// #1049 — the owner withdraws a published order before any driver is selected
-// (backend ON only). An inline confirm inside the order card; the server answer
-// decides: success settles the read region to «Заказ отменён», a refusal stays
-// here with its reason (a retry only where a repeat can help).
+// #1049 — the owner withdraws a published order before any driver is selected.
+// An inline confirm inside the order card; the answer decides: success settles
+// the read region to «Заказ отменён», a refusal stays here with its reason (a
+// retry only where a repeat can help). Backend ON: the server answers. Backend
+// OFF (#1188): the local order store is the record (cancelOwnLocalOrder).
+// How often the board looks for new offers in the background (backend ON).
+const OFFERS_POLL_MS = 6000;
+
 const ORDER_CANCEL_QUESTION = 'Отменить заказ? Водители перестанут его видеть, их отклики будут отклонены.';
 
 function renderOrderCancelHtml(stage, { message = '', retry = false, profile = false } = {}) {
@@ -1082,7 +1101,11 @@ function renderOrderCancelHtml(stage, { message = '', retry = false, profile = f
         ${primary}
       </div>`;
   }
-  return '<button type="button" class="responses__cancel-order" data-order-action="ask-cancel">Отменить заказ</button>';
+  // #1188 — the owner may also change the price, the time or the comment of the open order.
+  return `<div class="responses__order-manage">
+      <button type="button" class="responses__edit-order" data-order-action="edit-order">Изменить заказ</button>
+      <button type="button" class="responses__cancel-order" data-order-action="ask-cancel">Отменить заказ</button>
+    </div>`;
 }
 
 // #1049 — the read region after a confirmed cancel (or on entry to an order
@@ -1318,6 +1341,13 @@ function responsesSafetySheetHtml() {
 function renderList(drivers, selectedDriverId, declined, sortMode) {
   const sorted = sortDrivers(drivers, sortMode);
   const allDeclined = drivers.length > 0 && declined.size === drivers.length;
+  // #1185 — the counter is the offers still on the table: a declined driver no longer counts, and
+  // the number of hidden ones is said next to it (they can be restored).
+  const hiddenCount = drivers.filter((d) => declined.has(d.id)).length;
+  const activeCount = drivers.length - hiddenCount;
+  const countLabel = hiddenCount > 0
+    ? `${responsesWord(activeCount)} · ${hiddenCount} отклонено`
+    : responsesWord(activeCount);
   const chips = SORT_MODES.map((m) => {
     const active = m.key === sortMode;
     return `<button type="button" class="responses__chip${active ? ' is-active' : ''}"
@@ -1326,8 +1356,8 @@ function renderList(drivers, selectedDriverId, declined, sortMode) {
   return `
     <div class="responses__toolbar">
       <div class="responses__count">
-        <span class="responses__count-badge">${escapeHtml(String(drivers.length))}</span>
-        <span class="responses__count-label">${escapeHtml(responsesWord(drivers.length))}</span>
+        <span class="responses__count-badge">${escapeHtml(String(activeCount))}</span>
+        <span class="responses__count-label">${escapeHtml(countLabel)}</span>
       </div>
       <div class="responses__status">
         <span class="responses__status-dot" aria-hidden="true"></span>
@@ -1393,6 +1423,7 @@ function renderOffer(driver) {
           <span class="responses__driver-note-icon" aria-hidden="true">${QUOTE_SVG}</span>
           <span class="responses__driver-note-text">${escapeHtml(driver.note || 'Готов подъехать к точке подачи.')}</span>
         </div>
+        ${driver.previousTerms ? '<p class="responses__driver-previous-terms">Отклик на прежние условия — время или комментарий заказа с тех пор изменились.</p>' : ''}
         <div class="responses__offer-actions">
           <button type="button" class="bd-btn primary responses__offer-select" data-action="select">
             ${CHECK_SVG}
@@ -1672,6 +1703,11 @@ export default function responses() {
   // #1049 — the owner's order already withdrawn (its local copy follows a
   // confirmed server cancel): no offers read, the canceled state only.
   const orderCanceledOnEntry = backendAuthoritative && !!canonicalOrder && canonicalOrder.status === 'CANCELED';
+  // #1188 — with the backend OFF the owner's own order on this device (never the Inbox demo
+  // order, never a fixture) can be withdrawn too. A withdrawn local order already opens on the
+  // canceled state (localOrderCanceled below).
+  const localOwnOrder = () => !fixture && !backendAuthoritative && !isBackendEnabled()
+    && !request.isDemoOrder && isOwnLocalOrder(canonicalOrder);
 
   // BD-DRIVER-MAP-X-15 — handoff detection. The URL `state` is only a UI hint;
   // once the linked order is actually accepted (a driver took it on DriverMap,
@@ -1743,7 +1779,15 @@ export default function responses() {
         ? []
         : buildDriversForOrder(request, null, false));
   let readState = isAccepted ? 'loaded' : (fixture || (backendAuthoritative ? 'loading' : 'loaded'));
+  // A locally canceled order (backend OFF) is just as final: without this the board kept
+  // «Принимаем отклики» with select buttons that could do nothing.
+  const localOrderCanceled = !isBackendEnabled() && !fixture
+    && !!canonicalOrder && canonicalOrder.status === 'CANCELED';
   if (!isAccepted && orderCanceledOnEntry) {
+    readState = 'canceled';
+    effectiveState = 'canceled';
+  }
+  if (!isAccepted && localOrderCanceled) {
     readState = 'canceled';
     effectiveState = 'canceled';
   }
@@ -1983,8 +2027,9 @@ export default function responses() {
   }
   root.querySelector('#responses-shield').addEventListener('click', openSafetySheet);
 
+  // #1181 — «На карту» goes to the map, as its label says (it used to open the order form).
   root.querySelector('#responses-edit').addEventListener('click', () => {
-    go('/order-map-draft');
+    go('/map');
   });
 
   const readRegion = root.querySelector('#responses-read-region');
@@ -1999,7 +2044,7 @@ export default function responses() {
   let orderCancelPending = false;
 
   function orderCancelable() {
-    return backendAuthoritative && !fixture && !!canonicalOrder && canonicalOrder.status === 'CREATED'
+    return (backendAuthoritative || localOwnOrder()) && !fixture && !!canonicalOrder && canonicalOrder.status === 'CREATED'
       && !isAccepted && readState !== 'role-gate' && readState !== 'canceled';
   }
 
@@ -2037,7 +2082,12 @@ export default function responses() {
     orderCancelPending = true;
     renderOrderCancel('pending');
     try {
-      await cancelOrderOnBackend(request.orderId);
+      if (backendAuthoritative) {
+        await cancelOrderOnBackend(request.orderId);
+      } else if (!cancelOwnLocalOrder(request.orderId)) {
+        // #1188 — backend OFF: the local copy is no longer an open order of this user.
+        throw Object.assign(new Error('order is not cancelable'), { code: ORDER_NOT_CANCELABLE });
+      }
     } catch (err) {
       orderCancelPending = false;
       if (!document.body.contains(root)) return;
@@ -2089,6 +2139,8 @@ export default function responses() {
         focusOrderCancel('[data-order-action="ask-cancel"]');
       } else if (action === 'open-profile') {
         go('/profile');
+      } else if (action === 'edit-order') {
+        if (request.orderId && orderCancelable()) go(`/order-map-draft?orderId=${encodeURIComponent(request.orderId)}`);
       } else if (action === 'confirm-cancel') {
         void cancelOrder();
       }
@@ -2227,10 +2279,23 @@ export default function responses() {
     renderReadRegion();
   }
 
-  async function loadServerOffers({ isRetry = false } = {}) {
+  // The identity of the offers the board shows: every field of every card (driver, car, plate,
+  // price, message, marks), so a re-sent offer with a new car or name is not mistaken for the old
+  // one. A silent refresh with the same offers changes nothing on screen (the passenger's
+  // selection, sort and hidden cards stay as they are).
+  let offersSignature = null;
+  function signatureOf(list) {
+    return JSON.stringify(list);
+  }
+  // Reads in flight (entry, «Проверить отклики», background). A background tick never starts while
+  // one is pending, so it cannot supersede a manual check and leave its button busy.
+  let offersReadsInFlight = 0;
+
+  async function loadServerOffers({ isRetry = false, silent = false } = {}) {
     if (!backendAuthoritative || fixture || readState === 'canceled' || !document.body.contains(root)) return;
     const runId = ++offersReadRunId;
     if (isRetry) setRetryBusy(true);
+    offersReadsInFlight += 1;
 
     try {
       const serverOffers = await listOrderOffers(request.orderId);
@@ -2239,7 +2304,11 @@ export default function responses() {
       // handoff wins; a newly terminal ride suppresses the stale accepted card
       // and lets this successful offers result settle normally.
       if (settleLatestHandoff()) return;
-      drivers = buildDriversForOrder(request, serverOffers, true);
+      const nextDrivers = buildDriversForOrder(request, serverOffers, true);
+      const nextSignature = signatureOf(nextDrivers);
+      if (silent && nextSignature === offersSignature) return;
+      offersSignature = nextSignature;
+      drivers = nextDrivers;
       readState = drivers.length ? 'loaded' : 'empty';
       effectiveState = readState === 'loaded' ? loadedDomainState() : 'empty';
       selectedDriver = null;
@@ -2248,6 +2317,9 @@ export default function responses() {
       renderReadRegion();
     } catch (err) {
       if (runId !== offersReadRunId || !document.body.contains(root)) return;
+      // A failed background refresh keeps the board the passenger is looking at; the next tick or
+      // «Проверить отклики» tries again.
+      if (silent) return;
       if (settleLatestHandoff()) return;
       // BD-AUTH-POLICY-01B-C (K3-2): a driver-mode session is refused — show the way to the profile
       // switch instead of a retry that cannot succeed.
@@ -2267,6 +2339,8 @@ export default function responses() {
       effectiveState = 'empty';
       readState = 'error';
       renderReadRegion();
+    } finally {
+      offersReadsInFlight -= 1;
     }
   }
 
@@ -2289,8 +2363,10 @@ export default function responses() {
         return;
       }
 
+      // #1181 — this control never edited the order: it opened a blank form that published a
+      // second one. It is labelled for what it does and starts from the route choice.
       if (event.target.closest('#responses-map')) {
-        go('/order-map-draft');
+        go('/route-picker');
         return;
       }
 
@@ -2407,6 +2483,16 @@ export default function responses() {
       if (!document.body.contains(root)) return;
       void loadServerOffers();
     }, 0);
+    // Offers arrive while the passenger waits on this board: refresh them in the background
+    // (there is no push channel yet). Only while the order still takes offers and the passenger
+    // is not choosing or withdrawing it; never in a hidden tab; stops once the screen is gone.
+    const offersPollId = setInterval(() => {
+      if (!document.body.contains(root)) { clearInterval(offersPollId); return; }
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (selecting || orderCancelPending || isAccepted || offersReadsInFlight > 0) return;
+      if (readState !== 'empty' && readState !== 'loaded') return;
+      void loadServerOffers({ silent: true });
+    }, OFFERS_POLL_MS);
   }
 
   queueMicrotask(markFeedTabActive);

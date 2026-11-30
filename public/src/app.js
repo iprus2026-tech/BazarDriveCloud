@@ -3,6 +3,7 @@
 import './telegram_launch.js';
 import { register, start, go, setPendingAction, consumePendingAction, setAdmissionGuard, isCurrentDevDocsRoute, setScreenChromeMount, getRenderedRoute, onRouteRendered } from './router.js';
 import { getTelegramLaunch } from './telegram_launch.js';
+import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
 import { user } from './state.js';
@@ -13,10 +14,11 @@ import { initAppConnectionStatus } from './app_connection_status.js';
 import { getSmokeRole, resolveRole, clearSmokeRole } from './smoke_role.js';
 import { isBackendEnabled } from './api_config.js';
 import { createAuthSessionBootstrap, sessionRouteAdmission } from './auth_session_bootstrap.js';
-import { AUTH_STORAGE_KEY, getAuthToken, getAuthUserId, isAuthTabRejected } from './auth_token.js';
+import { AUTH_STORAGE_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth } from './auth_token.js';
 import { setLocalLogoutObserver, resetLocalSession, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
 import { createAuthLogout } from './auth_logout.js';
 import { putSessionActiveRole } from './api_client.js';
+import { roleCorrectedRoute } from './role_gate.js';
 import { mountDriverRideReturn } from './driver_ride_return.js';
 
 import welcome    from './screens/welcome.js';
@@ -43,6 +45,9 @@ import tripReceipt from './screens/trip_receipt.js';
 import orderDetail from './screens/order_detail.js';
 import settings    from './screens/settings.js';
 import opsScreens  from './screens/ops_screens.js';
+
+// BD-THEME-01 — paint the stored device theme before the first screen mounts.
+applyTheme();
 
 register('/welcome',     welcome);
 register('/feed',        feed);
@@ -74,7 +79,8 @@ register('/onboarding', (context) => {
       && !bootSession.hasUncommittedLogin()
       && bootSession.retainAuthenticatedCleanupOwner(() => context.isCurrent())) {
     // Reload loses the volatile handoff, but the authenticated incomplete actor
-    // still needs an explicit Back/Guest cleanup owner.
+    // still needs an explicit Back/Guest cleanup owner. With the switch transport the
+    // onboarding screen can also resume it through the server (#1177, resumableLogin).
     onboardingHandoffOwner = context;
   }
   return onboarding(context, {
@@ -95,6 +101,7 @@ register('/onboarding', (context) => {
     return onboardingDetach.logout(options);
   },
   hasUncommittedLogin: () => bootSession.hasUncommittedLogin(),
+  resumableLogin: () => bootSession.resumableLogin(),
   recoveredLogin,
   });
 });
@@ -260,9 +267,15 @@ document.getElementById('fab').addEventListener('click', () => {
 // One controller owns both boot and post-verify reconciliation.
 // Rejected or mismatching candidate/bound ownership invalidates only this tab's
 // projection. A matching candidate still waits for server-confirmed admission.
+// A fresh tab (a phone relaunch) first takes back a server-confirmed session as a candidate, so
+// its profile projection is kept; the session read below still has to confirm it, and a refusal
+// resets the projection through onRejectedSession. Without such a record nothing changes.
+if (isBackendEnabled() && isAuthTabRejected()) adoptConfirmedAuth();
 if (isBackendEnabled() && isAuthTabRejected()
     && user.get().role !== 'guest') user.resetCacheOnly();
 const bootSession = createAuthSessionBootstrap({
+  // #1177 — lets a reload-reconstructed onboarding owner be confirmed again through the server.
+  switchActiveRole: role => putSessionActiveRole(role),
   onRejectedSession: () => {
     if (user.get().role !== 'guest') user.resetCacheOnly();
   },
@@ -310,6 +323,22 @@ setAdmissionGuard(
       && user.get().onboarded !== true;
     if ((bootSession.hasUncommittedLogin() || authenticatedIncomplete)
         && path !== '/onboarding') return '/onboarding';
+    // #1183 — with a real session `?role=` on the ride, confirmation and profile screens must
+    // agree with the account's active role (the server's, from the session read). Backend OFF
+    // never reaches this: its snapshot is LOCAL_DEMO_BOOT, and `?role=` stays the single-device
+    // demo's view switch there.
+    if (admission && typeof admission !== 'string' && snapshot.state === 'AUTHENTICATED') {
+      const corrected = roleCorrectedRoute((location.hash || '').slice(1), snapshot.user?.activeRole);
+      if (corrected) {
+        // Replace the mistyped entry instead of stacking the corrected one on top of it:
+        // otherwise browser Back lands on the uncorrected URL and is bounced forward again.
+        // A throwing replaceState falls back to the router's ordinary navigation.
+        try {
+          history.replaceState(null, '', `${location.pathname}${location.search}#${corrected}`);
+        } catch { /* the router's go() below still navigates */ }
+        return corrected;
+      }
+    }
     return admission;
   },
   () => showBootSession(bootSession.getSnapshot()),

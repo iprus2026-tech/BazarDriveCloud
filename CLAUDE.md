@@ -165,6 +165,7 @@ Use registered runtime routes from `public/src/app.js`. Important routes:
 - `/route-picker`
 - `/route-preview`
 - `/order-map-draft`
+- `/order-map-draft?orderId=...` (edit mode of the caller's own open order — see Order Map Draft flow note)
 - `/order/<id>` (Order Detail; `/order` is the exact-registration anchor — see Order Detail flow note)
 - `/responses`
 - `/respond?postId=...`
@@ -191,12 +192,17 @@ Use real runtime paths (public/src/screens/feed.js, etc).
 ### Onboarding
 `/onboarding` has more than one entry point, and they resolve differently — do not
 collapse them:
-- The first-run Start path (`welcome.js`'s `startLoading()`) never opens `/onboarding`
-  at all — after role + permissions + loading it routes straight to `/driver-map` or
-  `/feed` (or runs a pending action).
-- Only the welcome `Войти` handler calls bare `go('/onboarding')`; on `finish()`, a
-  pending action wins if one is set, otherwise passenger -> `/feed`, driver ->
-  `/profile` (never back to `/welcome`).
+- The first-run Start path (`welcome.js`'s `startLoading()`) never calls
+  `go('/onboarding')` itself — after role + permissions + loading it routes to
+  `/driver-map` or `/feed` (or runs a pending action). Backend OFF: that is where the
+  user lands. Backend ON: the session admission guard (`sessionRouteAdmission()` in
+  `auth_session_bootstrap.js`, wired in `app.js`) sends an anonymous user from those
+  routes to `/onboarding`, so the first run continues there — and onboarding opens on
+  the phone step, not on «Кто вы?», because the role was just chosen
+  (`roleAlreadyChosen()` in `onboarding.js`; «Назад» still reaches the role step).
+- Only the welcome `Войти` handler calls bare `go('/onboarding')` (no role yet, so it
+  opens on the role step); on `finish()`, a pending action wins if one is set,
+  otherwise passenger -> `/feed`, driver -> `/profile` (never back to `/welcome`).
 - `#/onboarding?step=phone` is a separate deep-link re-entry, called only by
   `profile.js` (`#pfp-verify-getcode` / `#pfp-verify-confirm`). Completing it calls
   `completePhoneVerification()`, which navigates to the fixed `verifyReturnRoute()`
@@ -229,6 +235,14 @@ Submit does not navigate directly. Runtime behavior:
 - User taps success CTA responses or my-order.
 - `handleAction` navigates to `/responses?orderId=...&state=empty`.
 Docs and smoke expectations must preserve the success-card state before the CTA tap.
+A reload or re-entry with the same route restores that order's card (`findOwnOpenOrderForRoute`),
+not a fresh form.
+
+Edit mode (#1188): `/order-map-draft?orderId=<id>` — entered from «Изменить заказ» on
+`/responses` — edits the caller's own `CREATED` order in place: price, time, comment; the route
+is fixed (another route is a new order). It sends only the changed terms through
+`updateOwnOrderTerms()` (backend ON: `PATCH /api/v1/orders/:orderId`; OFF: the local store and
+its local offers) and returns to `/responses?orderId=...`. It never touches the new-order draft.
 
 ### Responses
 Selecting a driver builds active ride:

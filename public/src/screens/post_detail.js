@@ -2,16 +2,19 @@ import { listFeedPosts } from '../mock_api.js';
 import { loadResource } from '../data_layer.js';
 import { escapeHtml } from '../util.js';
 import { go, setPendingAction } from '../router.js';
-import { user } from '../state.js';
+import { user, refreshDriverLineOff } from '../state.js';
 import {
   canAcceptOrder,
   canAcceptPassengerRequest,
   canManageOwnOrder,
   acceptPassengerRequestFromPost,
   acceptCanonicalRideOrder,
+  isDriverMode,
 } from '../ride_actions.js';
+import { ownOfferLabel } from '../response_store.js';
 import { applySmokeRole } from '../smoke_role.js';
 import { isBackendEnabled } from '../api_config.js';
+import { busyDriverRide } from '../driver_current_trip.js';
 
 const TYPE_LABELS = {
   trip:          'Поездка',
@@ -246,6 +249,8 @@ function pickCtaSpec(post, u) {
     return { kind: 'respond', label: 'Откликнуться' };
   }
   if (post.type === 'trip') {
+    // The author of a trip offer has nobody to write to: no «Написать водителю» to oneself.
+    if (canManageOwnOrder(post, u)) return { kind: 'none' };
     return { kind: 'chat', label: 'Написать водителю' };
   }
   if (post.type === 'marketplace') {
@@ -311,7 +316,19 @@ function runCtaAction(spec, post, detailsHref) {
     return;
   }
   if (spec.kind === 'accept') {
+    // #1185 — «На линии» switched off since the button was drawn (also in another tab): no accept;
+    // re-render so the button becomes «Откликнуться».
+    if (refreshDriverLineOff()) {
+      go(postId ? `/post?id=${encodeURIComponent(postId)}` : '/feed');
+      return;
+    }
     if (!canAcceptPassengerRequest(fresh, post)) return;
+    // One ride at a time: an unfinished ride is reopened instead of accepting another.
+    const busy = busyDriverRide();
+    if (busy) {
+      go(`/active-ride?role=driver&tripId=${encodeURIComponent(busy.tripId)}`);
+      return;
+    }
     if (post.canonical === 'ride_order' && post.orderId) {
       // BD-LIFE-06 — accurate accept-source label so the seeded ride
       // does not claim it came from /driver-map.
@@ -333,7 +350,13 @@ function renderPost(root, post, guestReadOnly = false) {
   const u = applySmokeRole(user.get());
   const onboarded = !guestReadOnly && !!u.onboarded;
   const detailsHref = `/post?id=${encodeURIComponent(post.id || '')}`;
-  const ctaSpec = guestReadOnly ? { kind: 'none' } : pickCtaSpec(post, u);
+  const pickedCta = guestReadOnly ? { kind: 'none' } : pickCtaSpec(post, u);
+  // #1176 — a driver who already responded to this passenger request from this device sees
+  // their offer on the button; the same action opens it for editing. Applied here, outside the
+  // pure resolver: it reads the device-local response store.
+  const ownOffer = pickedCta.kind === 'respond' && post.type === 'trip' && post.passenger === true && isDriverMode(u)
+    ? ownOfferLabel(post) : '';
+  const ctaSpec = ownOffer ? { ...pickedCta, label: ownOffer } : pickedCta;
 
   const metaLine = [
     post.role ? escapeHtml(post.role) : '',

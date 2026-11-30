@@ -18,6 +18,11 @@
 // storage layout):
 //
 //   bazardrive.auth.v1              → auth_token.js (clearAuth() — the bearer-token session, R17)
+//
+// Not cleared here, documented: bazardrive.auth.confirmed.v1 → auth_token.js — the ownerVersion
+// of the last server-confirmed auth record (new-tab continuity). A pointer only: no token, no
+// identity; a later login writes a new ownerVersion that a stale pointer cannot match.
+//
 //   bazardrive.ride_history.v1      → ride_history.js
 //   bazardrive.favorite_routes.v1   → favorite_routes.js (clearFavoriteRoutes()
 //                                     also clears
@@ -27,7 +32,7 @@
 //                                     screens/active_ride.js) and
 //                                     daily_communication_store.js under
 //                                     __daily_communication_threads__
-//   bazardrive.responses.v1         → screens/respond.js, screens/chat.js
+//   bazardrive.responses.v1         → screens/respond.js, screens/chat.js, response_store.js (#1188 order-edit reconcile)
 //   bazardrive.respond.v1           → screens/respond.js
 //   bazardrive.trip_confirmation.v1 → screens/trip_confirmation.js,
 //                                     screens/chat.js
@@ -60,6 +65,7 @@
 //                                     Order Detail 01D-2A passenger-selection
 //                                     overlay).
 //   bazardrive.myposts.v1           → mock_api.js
+//   bazardrive.inbox_read.v1        → mock_api.js (ids of opened Inbox items)
 //   profileTripDemo                 → passenger Profile demo override
 //
 // Intentionally NOT cleared (not user-scoped):
@@ -70,6 +76,8 @@
 //                            seeded sample posts.
 //   bazardrive.map_prefs.v1 — device-level map preferences, identity
 //                             agnostic.
+//   bazardrive.theme.v1     — device-level colour theme (theme.js),
+//                             identity agnostic.
 //
 // Intentionally NOT cleared (dev/test artefacts, not user data):
 //   bazardrive.debug.publish — dev-only publish debug-trail toggle
@@ -101,6 +109,7 @@ import { clearRouteDraftStore } from './screens/route_picker.js';
 import { clearOrderFormDraftStore } from './screens/order_map_draft.js';
 import {
   clearMyPostsStore,
+  clearInboxReadStore,
   clearRideOrdersStore,
   clearDriverReceiptsStore,
 } from './mock_api.js';
@@ -154,6 +163,7 @@ export function clearUserScopedCachesPreservingAuth() {
   clearRideOrdersStore();
   clearDriverReceiptsStore();
   clearMyPostsStore();
+  clearInboxReadStore();
   clearDriverOfferStore();
   clearTripDemoMode();
   return true;

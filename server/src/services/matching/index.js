@@ -97,7 +97,9 @@ export default async function matchingService(app) {
           car: { type: 'string', maxLength: 120 },
           rating: { type: 'string', maxLength: 8 },
           etaMin: { type: 'integer', minimum: 1, maximum: 1440 },
-          price: { type: 'number', minimum: 0, maximum: 9999999999.99 },
+          // Above zero (#1178): a zero bid becomes a ride whose receipt can never be written
+          // (RECEIPT_FARE_UNKNOWN). An offer without a price still falls back to the estimate.
+          price: { type: 'number', exclusiveMinimum: 0, maximum: 9999999999.99 },
           message: { type: 'string', maxLength: 1000 },
           // #1113 — the car as separate fields; the plate is required (the passenger's pickup check).
           vehicleModel: { type: 'string', maxLength: 120 },
@@ -132,8 +134,9 @@ export default async function matchingService(app) {
         return { err: [403, 'CANNOT_OFFER_OWN_ORDER', 'cannot offer on your own order'] };
       }
       if (order.status !== 'CREATED') return { err: [409, 'ORDER_NOT_OPEN', 'order is not open for offers'] };
-      // Idempotent: upsert creates a fresh 'sent' offer or re-sends a withdrawn one; a no-op
-      // conflict (already 'sent' or terminal) returns no row, so read the existing one back.
+      // One offer per driver: upsert creates a fresh 'sent' offer, or gives a still-open one the
+      // details of this request (#1176 — a revised bid replaces the first). A no-op conflict (a
+      // terminal offer) returns no row, so read the existing one back.
       let row = await upsertOffer(client, {
         legacyId: newOfferId(order.legacy_id, viewer.userId),
         orderId: order.id,

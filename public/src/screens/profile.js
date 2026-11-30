@@ -18,11 +18,13 @@ import { readPassengerProfile, loadPassengerHistory, loadPassengerContext, passe
 import { trapFocus } from '../overlay.js';
 import { escapeHtml } from '../util.js';
 import {
-  listMyPostsSync, listDriverReceipts, listDriverReceiptsResolved, countCompletedPassengerTrips, listHistoryFromBackend,
+  listMyPublicationsSync, listDriverReceipts, listDriverReceiptsResolved, countCompletedPassengerTrips, listHistoryFromBackend,
+  countDriverHistoryTrips,
 } from '../mock_api.js';
 import { isBackendEnabled, getSessionToken } from '../api_config.js';
 import { reportAppShellError, dismissAppShellError } from '../app_error_triggers.js';
 import { isDriverMode } from '../ride_actions.js';
+import { shortRideNumber } from '../passenger_order_utils.js';
 import { getSmokeRole, setSmokeRole, applySmokeRole, clearSmokeRole, resolveRole } from '../smoke_role.js';
 import { readRideHistoryStatus, clearRideHistory } from '../ride_history.js';
 import { buildRepeatRouteDraft, writeRepeatRouteDraft } from '../repeat_route.js';
@@ -36,6 +38,9 @@ import {
   countArchivedGarageVehicles,
   listArchivedGarageVehicles,
   getGarageReadinessState,
+  garageDraftError,
+  GARAGE_MODEL_REQUIRED,
+  VEHICLE_TEXT_MAX,
 } from '../garage.js';
 
 // ── SVG constants ─────────────────────────────────────────────────────────────
@@ -435,7 +440,9 @@ function renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRo
             ${passengerMenuRow('pfp-role-switch', SVG_CAR_FRONT, 'Продолжить как водитель',
               model.backend ? 'Сменить роль аккаунта' : 'Переключить режим этой вкладки')}
             ${model.backend ? roleSwitchErrorHtml('pfp-role-switch-err') : ''}
-            ${passengerMenuRow('pfp-logout', SVG_LOGOUT, 'Выйти', 'Завершить локальную сессию')}
+            ${passengerMenuRow('pfp-logout', SVG_LOGOUT, 'Выйти',
+              // #1185 — with the backend ON this revokes the server session of this device.
+              model.backend ? 'Выйти из аккаунта на этом устройстве' : 'Завершить локальную сессию')}
           </div>
         </div>
       </div>
@@ -726,6 +733,15 @@ function driverHeroHtml(u) {
     </div>`;
 }
 
+// #1185 — with the backend ON the driver's trip counts come from their own server history
+// (countDriverHistoryTrips) once the history read lands; the first paint keeps the local count.
+function applyDriverTripCounts(root, counts) {
+  const hero = root.querySelector('.pf2-hero__trips');
+  if (hero) hero.textContent = `${counts.total} ${pluralRu(counts.total, 'поездка', 'поездки', 'поездок')}`;
+  const week = root.querySelector('.pf2-stat-card[data-stat="week-trips"] .pf2-stat-val');
+  if (week) week.textContent = String(counts.thisWeek);
+}
+
 function statusCardHtml(u) {
   const state   = getDriverStatusState(u);
   const checked = u.driverOnline ? ' checked' : '';
@@ -760,7 +776,7 @@ function driverStatsHtml() {
         <span class="pf2-stat-val pf2-stat-val--accent">—</span>
         <span class="pf2-stat-label">Доход · нет данных</span>
       </div>
-      <div class="pf2-stat-card">
+      <div class="pf2-stat-card" data-stat="week-trips">
         <span class="pf2-stat-val">${weekTrips}</span>
         <span class="pf2-stat-label">Поездок за 7 дней</span>
       </div>
@@ -1008,8 +1024,9 @@ function driverCreateActionsHtml() {
 
 // ── My publications (BD-PROFILE-MY-POSTS-01) ────────────────────────────────
 // Inline Profile section listing the current user's locally created posts.
-// Data source: listMyPostsSync() (localStorage + in-memory FEED_POSTS_V2,
-// filtered by createdByCurrentUser). No new route — entry point lives in
+// Data source: listMyPublicationsSync() — the feed posts (localStorage + in-memory
+// FEED_POSTS_V2, filtered by createdByCurrentUser) plus the user's own open ride
+// orders, which is how a «Попутчик» request is published (#1185). No new route — entry point lives in
 // Profile only. Empty state CTA navigates to /new (composer).
 
 const POST_TYPE_LABELS = {
@@ -1068,7 +1085,7 @@ function myPostCardHtml(p) {
 }
 
 function myPostsSectionHtml() {
-  const posts = listMyPostsSync();
+  const posts = listMyPublicationsSync();
   const count = posts.length;
   const header = `
     <div class="pf-mypub-header">
@@ -2395,7 +2412,7 @@ function driverReceiptRowHtml(r) {
       <button type="button" class="pf2-po-trip-row" data-receipt-trip="${escapeHtml(tripId)}">
         <span class="pf2-po-trip-icon" aria-hidden="true">${SVG_DOC_LG}</span>
         <span class="pf2-po-trip-info">
-          <span class="pf2-po-trip-name">Чек поездки № ${escapeHtml(tripId)}</span>
+          <span class="pf2-po-trip-name">Чек поездки № ${escapeHtml(shortRideNumber(tripId))}</span>
           <span class="pf2-po-trip-meta">
             ${when ? `<span class="pf2-po-trip-sub">${escapeHtml(when)}</span>` : ''}
             ${badge}
@@ -2576,15 +2593,15 @@ function garageAddSheetHtml() {
           <div class="pf2-garage-add-sheet__body">
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Модель *</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-model" name="model" placeholder="Toyota Prius" autocomplete="off" required>
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-model" maxlength="${VEHICLE_TEXT_MAX}" name="model" placeholder="Toyota Prius" autocomplete="off" required>
             </label>
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Цвет</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-color" name="color" placeholder="белый" autocomplete="off">
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-color" maxlength="${VEHICLE_TEXT_MAX}" name="color" placeholder="белый" autocomplete="off">
             </label>
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Номер</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-plate" name="plate" placeholder="А 123 ВС 77" autocomplete="off">
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-add-plate" maxlength="16" name="plate" placeholder="А 123 ВС 77" autocomplete="off">
             </label>
             <label class="pf2-garage-add-sheet__active-toggle">
               <input type="checkbox" id="pf2-garage-add-make-active" data-garage-add-action="make-active-toggle">
@@ -2620,15 +2637,15 @@ function garageEditSheetHtml() {
           <div class="pf2-garage-add-sheet__body">
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Модель *</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-model" name="edit-model" placeholder="Toyota Prius" autocomplete="off" required>
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-model" maxlength="${VEHICLE_TEXT_MAX}" name="edit-model" placeholder="Toyota Prius" autocomplete="off" required>
             </label>
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Цвет</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-color" name="edit-color" placeholder="белый" autocomplete="off">
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-color" maxlength="${VEHICLE_TEXT_MAX}" name="edit-color" placeholder="белый" autocomplete="off">
             </label>
             <label class="pf2-garage-add-sheet__field">
               <span class="pf2-garage-add-sheet__label">Номер</span>
-              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-plate" name="edit-plate" placeholder="А 123 ВС 77" autocomplete="off">
+              <input type="text" class="pf2-garage-add-sheet__input" id="pf2-garage-edit-plate" maxlength="16" name="edit-plate" placeholder="А 123 ВС 77" autocomplete="off">
             </label>
             <p class="pf2-garage-add-sheet__error" id="pf2-garage-edit-error" data-garage-edit-state="idle" hidden>Укажите модель, чтобы сохранить авто.</p>
           </div>
@@ -2803,6 +2820,7 @@ function wireGarageActions(root, vehicles = []) {
     const errEl = root.querySelector('#pf2-garage-add-error');
     if (errEl) {
       errEl.hidden = true;
+      errEl.textContent = GARAGE_MODEL_REQUIRED;
       errEl.dataset.garageAddState = 'idle';
     }
   };
@@ -2861,6 +2879,17 @@ function wireGarageActions(root, vehicles = []) {
       color: colorEl?.value || '',
       plate: plateEl?.value || '',
     };
+    // #1185 — «!!!», a second car with the same plate and an 80-character model are refused here,
+    // with the reason in the sheet's single error line.
+    const problem = garageDraftError(draft, buildGarageVehicles(user.get()));
+    if (problem) {
+      if (errEl) {
+        errEl.textContent = problem;
+        errEl.hidden = false;
+        errEl.dataset.garageAddState = 'invalid';
+      }
+      return;
+    }
     const trimmedModel = typeof draft.model === 'string' ? draft.model.trim() : '';
     if (!trimmedModel) {
       if (errEl) {
@@ -2905,6 +2934,7 @@ function wireGarageActions(root, vehicles = []) {
     const errEl = root.querySelector('#pf2-garage-edit-error');
     if (errEl) {
       errEl.hidden = true;
+      errEl.textContent = GARAGE_MODEL_REQUIRED;
       errEl.dataset.garageEditState = 'idle';
     }
   };
@@ -2954,6 +2984,16 @@ function wireGarageActions(root, vehicles = []) {
       color: colorEl?.value || '',
       plate: plateEl?.value || '',
     };
+    // #1185 — same guards as the add sheet; the edited vehicle does not collide with itself.
+    const problem = garageDraftError(draft, buildGarageVehicles(user.get()), { exceptId: vehicleId });
+    if (problem) {
+      if (errEl) {
+        errEl.textContent = problem;
+        errEl.hidden = false;
+        errEl.dataset.garageEditState = 'invalid';
+      }
+      return;
+    }
     const trimmedModel = typeof draft.model === 'string' ? draft.model.trim() : '';
     if (!trimmedModel) {
       if (errEl) {
@@ -3731,8 +3771,17 @@ function renderDriver(root, u, logout, ownsScreen, switchRole) {
       return;
     }
 
-    if (e.target.closest('#pf2-ip-open-shift') || e.target.closest('#pf2-ip-check-ready')) {
+    const checkReadyBtn = e.target.closest('#pf2-ip-check-ready');
+    if (e.target.closest('#pf2-ip-open-shift') || checkReadyBtn) {
       maybeShowPermitWarn();
+      // #1185 — with the permit already marked the warning stays hidden, and «Проверить отметки»
+      // used to do nothing at all. Same transient label as its sibling stubs.
+      if (checkReadyBtn && user.get().taxiPermit && checkReadyBtn.dataset.busy !== '1') {
+        checkReadyBtn.dataset.busy = '1';
+        const orig = checkReadyBtn.innerHTML;
+        checkReadyBtn.textContent = 'Разрешение отмечено';
+        setTimeout(() => { checkReadyBtn.innerHTML = orig; delete checkReadyBtn.dataset.busy; }, 1500);
+      }
       return;
     }
 
@@ -3895,6 +3944,7 @@ export default function profile(renderContext, { logout = performLocalLogout, sw
       .then((items) => {
         if (!document.body.contains(root)) return;
         const all = Array.isArray(items) ? items : [];
+        applyDriverTripCounts(root, countDriverHistoryTrips(all));
         const serverScoped = scopeRole ? all.filter((e) => e && e.role === scopeRole) : all;
         // Merge with the role-scoped LOCAL history so local-only data survives the transition: the
         // passenger's just-submitted rating/tags/comment (local-only) and a locally-completed trip the

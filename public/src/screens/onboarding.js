@@ -1,4 +1,5 @@
-import { user, REQUIRED_DOCS } from '../state.js';
+import { user, REQUIRED_DOCS, shiftMarksFromDocuments } from '../state.js';
+import { isPlausiblePlate, VEHICLE_TEXT_MAX } from '../garage.js';
 import { go, consumePendingAction } from '../router.js';
 import { escapeHtml } from '../util.js';
 import { isBackendEnabled } from '../api_config.js';
@@ -128,6 +129,16 @@ const DOC_ID_TO_KEY = {
 
 const BODY_TYPES = ['Седан', 'Минивэн', 'Внедорожник', 'Хэтчбек'];
 
+// #1185 — the first run: the user picked passenger or driver on the welcome screen a moment ago
+// and nothing else exists yet (no phone, not registered). Onboarding does not ask «Кто вы?»
+// again. Not this case: a guest, an onboarded profile, a user with no role (welcome «Войти»),
+// and someone coming back to an unfinished registration with a phone already stored — there the
+// role step stays the first screen.
+export function roleAlreadyChosen(u) {
+  return !!u && u.onboarded !== true && !u.phone
+    && (u.role === 'passenger' || u.role === 'driver');
+}
+
 const REQ_DOC_COUNT = DOCS.filter((d) => d.required).length; // 3
 
 // BD-AUTH-OTP-CLIENT-01 (#1143) — OTP limits from the server (BD-AUTH-HARDEN-01, #824).
@@ -146,6 +157,18 @@ function otpWaitText(seconds) {
 }
 
 // ── Step sequences ────────────────────────────────────────────────────────────
+// #1185 — obvious-garbage guards for the wizard's own fields. They are deliberately loose: the
+// accepted plate FORMATS are an open product decision (#1178), so this only refuses input that is
+// not a phone / not a plate at all.
+// A phone is 10 digits, or 11 with the 7/8 trunk prefix.
+export function isPlausiblePhone(raw) {
+  const digits = String(raw == null ? '' : raw).replace(/\D/g, '');
+  return digits.length === 10 || (digits.length === 11 && (digits[0] === '7' || digits[0] === '8'));
+}
+
+// The plate rule and the text cap live in garage.js — the garage add / edit sheets use the same.
+export { isPlausiblePlate, VEHICLE_TEXT_MAX };
+
 function formatPhoneDisplay(raw) {
   const d = String(raw ?? '').replace(/\D/g, '');
   if (d.length === 10) return `+7 ${d.slice(0, 3)} ${d.slice(3, 6)}-${d.slice(6, 8)}-${d.slice(8)}`;
@@ -341,13 +364,13 @@ function renderCar(draft, step, total) {
       <div class="bd-field">
         <label class="bd-label" for="ob-make">Марка</label>
         <input class="bd-input" id="ob-make"
-               type="text" placeholder="Toyota, Kia, Hyundai…"
+               type="text" placeholder="Toyota, Kia, Hyundai…" maxlength="${VEHICLE_TEXT_MAX}"
                value="${escapeHtml(draft.vehicleMake)}">
       </div>
       <div class="bd-field">
         <label class="bd-label" for="ob-model">Модель</label>
         <input class="bd-input" id="ob-model"
-               type="text" placeholder="Camry, Rio, Accent…"
+               type="text" placeholder="Camry, Rio, Accent…" maxlength="${VEHICLE_TEXT_MAX}"
                value="${escapeHtml(draft.vehicleModel)}">
       </div>
       <div class="ob-row-2">
@@ -361,14 +384,14 @@ function renderCar(draft, step, total) {
         <div class="bd-field">
           <label class="bd-label" for="ob-color">Цвет</label>
           <input class="bd-input" id="ob-color"
-                 type="text" placeholder="Серебристый"
+                 type="text" placeholder="Серебристый" maxlength="${VEHICLE_TEXT_MAX}"
                  value="${escapeHtml(draft.vehicleColor)}">
         </div>
       </div>
       <div class="bd-field">
         <label class="bd-label" for="ob-plate">Госномер</label>
         <input class="bd-input ob-plate-input" id="ob-plate"
-               type="text" placeholder="А 123 АА 77"
+               type="text" placeholder="А 123 АА 77" maxlength="16"
                autocomplete="off"
                value="${escapeHtml(draft.vehiclePlate)}">
       </div>
@@ -384,6 +407,7 @@ function renderCar(draft, step, total) {
       </div>
     </div>
     <div class="ob-footer">
+      <p class="ob-subtitle" id="ob-err" role="alert" hidden></p>
       <button type="button" class="bd-btn primary" id="ob-next">Продолжить</button>
     </div>
   `;
@@ -517,21 +541,24 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
         })
         .map((d) => d.id)
     : [];
+  const editingProfile = currentUser.onboarded === true && !verifyPhoneOnly && !recoveredLogin;
   const draft = {
     role: knownRole ?? (startAtPhone ? 'passenger' : (currentUser.role ?? null)),
     // Prefill the existing number for the verify flow so the user re-confirms
     // their own phone rather than typing it from scratch.
     phone: recoveredLogin?.phone
       ? String(recoveredLogin.phone).replace(/\D/g, '')
-      : (verifyPhoneOnly && currentUser.phone) ? String(currentUser.phone) : '',
-    firstName: '',
-    lastName: '',
-    vehicleMake: '',
-    vehicleModel: '',
-    vehicleYear: '',
-    vehiclePlate: '',
-    vehicleColor: '',
-    vehicleBody: 'Седан',
+      : ((verifyPhoneOnly || editingProfile) && currentUser.phone) ? String(currentUser.phone).replace(/\D/g, '') : '',
+    // An onboarded user who reopens the wizard («Изменить») edits what is stored, so the
+    // steps start from it — finish() writes the whole draft back.
+    firstName: editingProfile ? (currentUser.firstName || '') : '',
+    lastName: editingProfile ? (currentUser.lastName || '') : '',
+    vehicleMake: editingProfile ? (currentUser.vehicleMake || '') : '',
+    vehicleModel: editingProfile ? (currentUser.vehicleModel || '') : '',
+    vehicleYear: editingProfile ? (currentUser.vehicleYear || '') : '',
+    vehiclePlate: editingProfile ? (currentUser.vehiclePlate || '') : '',
+    vehicleColor: editingProfile ? (currentUser.vehicleColor || '') : '',
+    vehicleBody: (editingProfile && currentUser.vehicleBody) || 'Седан',
     docs: new Set(prefillDocs),
   };
 
@@ -560,6 +587,8 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
   // continuing as passenger (when that grant exists) and logging out. Backend-ON only.
   // { attempt, roles, model, busy, error }
   let access = null;
+  // #1177 — true while a reloaded, already verified login is being confirmed with the server.
+  let resuming = false;
 
   const ownsScreen = () => renderContext.isCurrent();
   const expectedAuthRole = () => (verifyPhoneOnly && !rebuildProfileAfterVerify)
@@ -852,6 +881,63 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     });
   }
 
+  // #1177 — a reload during full onboarding loses the in-memory handoff, but the server session
+  // is still valid. After the role is chosen again, the stored login is confirmed through the
+  // server (auth.adoptRole: role switch + session read — the K4 path) and the flow continues at
+  // the profile step with no second OTP. A role that is not granted opens the «Вход выполнен»
+  // card (driver application / continue as passenger / exit). Any other failure falls back to
+  // the ordinary phone -> code flow. The role is always the user's explicit choice on this
+  // screen: nothing is resumed automatically.
+  let resumeTried = false;
+  function reloadedLoginResumable() {
+    if (resumeTried || !isBackendEnabled() || recoveredLogin || verifyPhoneOnly || startAtPhone
+        || currentUser.onboarded === true || otpAttempt || confirmedAttempt) return null;
+    return auth?.resumableLogin?.() ?? null;
+  }
+  async function resumeReloadedLogin(role) {
+    const resumable = reloadedLoginResumable();
+    if (!resumable || !['passenger', 'driver'].includes(role)) { next(); return; }
+    resumeTried = true;
+    const previousPhone = draft.phone;
+    draft.phone = String(resumable.phone).replace(/\D/g, '');
+    const otpIdx = steps().indexOf('otp');
+    // The stored phone must be exactly what this screen would verify, or the attempt is not ours.
+    if (normalizedPhone() !== resumable.phone || otpIdx < 0) {
+      draft.phone = previousPhone;
+      next();
+      return;
+    }
+    const attempt = { generation: otpGeneration, phone: resumable.phone, requested: true };
+    otpAttempt = attempt;
+    step = otpIdx;
+    resuming = true;
+    render();
+    let result;
+    try { result = await auth.adoptRole(role); } catch { result = { ok: false, code: 'ROLE_SWITCH_FAILED' }; }
+    if (!ownsAttempt(attempt)) return;
+    resuming = false;
+    if (result?.ok === true || result?.code === 'ROLE_NOT_GRANTED') {
+      // This attempt stands on an installed, already verified login — exactly the state a fresh
+      // verify leaves behind. If the user steps Back onto the code step, continuing must
+      // re-confirm it (auth.resumeLogin), never POST /auth/otp/verify for a code nobody
+      // requested (Codex P2 on #1194).
+      verifiedResponseReceived = true;
+    }
+    if (result?.ok === true) {
+      completeVerifiedLogin(result, attempt);
+      return;
+    }
+    if (result?.code === 'ROLE_NOT_GRANTED') {
+      enterAccess(attempt, result.roles || []);
+      return;
+    }
+    invalidateOtpAttempt();
+    const phoneIdx = steps().indexOf('phone');
+    step = phoneIdx >= 0 ? phoneIdx : 0;
+    render();
+    setStepError('Не удалось продолжить вход без кода. Подтвердите номер ещё раз.');
+  }
+
   function advanceFromOtpOnce() {
     if (!ownsScreen()) return;
     if (otpSubmitting) return;
@@ -885,6 +971,14 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     const profileIdx = steps().indexOf('profile');
     if (profileIdx >= 0) step = profileIdx;
   } else if (startAtPhone) {
+    const phoneIdx = steps().indexOf('phone');
+    if (phoneIdx >= 0) step = phoneIdx;
+  } else if (roleAlreadyChosen(currentUser) && !reloadedLoginResumable()) {
+    // #1185 — the welcome screen's «Начать» already asked «Кто вы?» and stored the answer; with the
+    // backend ON the app comes straight here, and the same question was asked a second time. The
+    // flow opens on the phone step with that role; «Назад» still leads to the role step, where it
+    // can be changed. A reloaded, already verified login keeps the role step (#1177: there the
+    // role is the explicit choice that resumes the login).
     const phoneIdx = steps().indexOf('phone');
     if (phoneIdx >= 0) step = phoneIdx;
   }
@@ -983,8 +1077,9 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     const role = backend ? passengerIdentity.activeRole : draft.role;
     if (backend && !auth.finishLogin()) return;
 
+    // #1185 — never the phone: displayName is public (posts, offers, chat), and «Пропустить» on
+    // the name step used to publish the user's number as their name.
     const displayName = [draft.firstName, draft.lastName].filter(Boolean).join(' ')
-      || draft.phone
       || 'Пользователь';
     const requiredDocIds = DOCS.filter((d) => d.required).map((d) => d.id);
     const documentsReady = role === 'driver'
@@ -1029,6 +1124,9 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       phoneVerified,
       documentsReady,
       driverDocuments,
+      // #1185 — «Путевой лист» / «Медосмотр» ticked here are the same fact as the line-readiness
+      // marks the gate reads; without them the driver saw both documents added and the gate at 5/7.
+      ...shiftMarksFromDocuments(driverDocuments),
     });
     const pending = consumePendingAction();
     if (pending) pending();
@@ -1040,6 +1138,13 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       root.innerHTML = renderAccess();
       root.dataset.step = 'access';
       attachAccessListeners();
+      return;
+    }
+    if (resuming) {
+      root.innerHTML = `<div class="ob-state" data-ob-step="loading">
+        <p class="ob-loading-message" role="status" aria-live="polite">Проверяем вход…</p>
+      </div>`;
+      root.dataset.step = 'resuming';
       return;
     }
     const name = currentStep();
@@ -1113,6 +1218,11 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
               go('/feed');
               return;
             }
+            // #1177 — a reloaded, already verified login skips phone and code.
+            if (reloadedLoginResumable()) {
+              void resumeReloadedLogin(draft.role);
+              return;
+            }
             next();
           });
         }
@@ -1129,6 +1239,11 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
           });
         }
         if (nextBtn) nextBtn.addEventListener('click', async () => {
+          // #1185 — an empty, «12» or 16-digit number is not a phone in either mode.
+          if (!isPlausiblePhone(draft.phone)) {
+            setStepError('Введите номер полностью: 10 цифр после +7');
+            return;
+          }
           // R17 / CUT-2 (#784): on a live backend, request the OTP (POST /auth/otp/request) before
           // advancing to the code step; on failure show an inline error and stay. Mock path advances.
           if (!isBackendEnabled()) { next(); return; }
@@ -1224,6 +1339,8 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
           const el = root.querySelector(sel);
           if (el) el.addEventListener('input', () => { draft[key] = el.value.trim(); });
         });
+        // #1185 — typing in any car field clears the step's validation message.
+        root.querySelector('.ob-scroll')?.addEventListener('input', () => setStepError(''));
         root.querySelectorAll('.ob-body-chip').forEach((chip) => {
           chip.addEventListener('click', () => {
             draft.vehicleBody = chip.dataset.body;
@@ -1232,7 +1349,20 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
             });
           });
         });
-        if (nextBtn) nextBtn.addEventListener('click', next);
+        if (nextBtn) nextBtn.addEventListener('click', () => {
+          // #1185 — «!!!» is not a plate, and an 80-character model is not a model.
+          if (!isPlausiblePlate(draft.vehiclePlate)) {
+            setStepError('Проверьте госномер: буквы и цифры, например А 123 АА 77');
+            return;
+          }
+          const tooLong = [draft.vehicleMake, draft.vehicleModel, draft.vehicleColor]
+            .some((v) => String(v || '').length > VEHICLE_TEXT_MAX);
+          if (tooLong) {
+            setStepError(`Марка, модель и цвет — не длиннее ${VEHICLE_TEXT_MAX} символов`);
+            return;
+          }
+          next();
+        });
         break;
       }
 

@@ -259,6 +259,18 @@ if (exists(mapboxRenderMapSmoke)) {
   }
 }
 
+// BD-MAP-MAPLIBRE-M2 (BD-DOCS-053) — provider-neutral map renderer seam: dark by default, MapLibre only
+// with a configured style (wins over Mapbox), Mapbox unchanged otherwise; vendored bundle not precached.
+const mapRendererSmoke = path.join(root, 'scripts', 'smoke-map-renderer.mjs');
+if (exists(mapRendererSmoke)) {
+  try {
+    execFileSync(process.execPath, [mapRendererSmoke], { stdio: 'pipe' });
+  } catch (e) {
+    const msg = (e.stdout ? e.stdout.toString() : e.message).slice(-400);
+    errors.push(`smoke-map-renderer.mjs failed\n${msg}`);
+  }
+}
+
 // BD-UX-ROLES-02 (#1139) — one 760px shell column for every screen with the tab bar; no screen
 // widens the shell on its own; both profiles in one column; .has-tabbar is set before the screen loads.
 const shellWidthSmoke = path.join(root, 'scripts', 'smoke-shell-width.mjs');
@@ -536,6 +548,18 @@ if (exists(orderLifecycleClientSmoke)) {
   } catch (e) {
     const msg = (e.stdout ? e.stdout.toString() : e.message).slice(-400);
     errors.push(`smoke-order-lifecycle-client.mjs failed\n${msg}`);
+  }
+}
+
+// Order edit, client side (#1188): the owner changes the price, the time or the comment of an open
+// order — the seam in both modes, the form's rules, the /responses entry and previous-terms mark.
+const orderEditClientSmoke = path.join(root, 'scripts', 'smoke-order-edit-client.mjs');
+if (exists(orderEditClientSmoke)) {
+  try {
+    execFileSync(process.execPath, [orderEditClientSmoke], { stdio: 'pipe' });
+  } catch (e) {
+    const msg = (e.stdout ? e.stdout.toString() : e.message).slice(-400);
+    errors.push(`smoke-order-edit-client.mjs failed\n${msg}`);
   }
 }
 
@@ -1589,6 +1613,29 @@ if (exists(responsesDeclineSortSmoke)) {
 // BD-CLOUD-DESIGN-LOADING-02A (#866) — Responses stable shell + four
 // matching-offers read states, deterministic fixtures, a11y skeleton, retry,
 // teardown guard, backend-OFF parity, and the version-only SW refresh.
+// /responses background offers refresh (backend ON): the period, its guards, the no-op on unchanged offers.
+const responsesOffersRefreshSmoke = path.join(root, 'scripts', 'smoke-responses-offers-refresh.mjs');
+if (exists(responsesOffersRefreshSmoke)) {
+  try {
+    execFileSync(process.execPath, [responsesOffersRefreshSmoke], { stdio: 'pipe' });
+  } catch (e) {
+    const msg = (e.stdout ? e.stdout.toString() : e.message).slice(-400);
+    errors.push(`smoke-responses-offers-refresh.mjs failed\n${msg}`);
+  }
+}
+
+// New-tab session continuity (backend ON): a server-confirmed record is taken back by a fresh tab
+// only after /auth/session confirms it again; unconfirmed, stale, revoked or foreign never are.
+const authNewTabContinuitySmoke = path.join(root, 'scripts', 'smoke-auth-new-tab-continuity.mjs');
+if (exists(authNewTabContinuitySmoke)) {
+  try {
+    execFileSync(process.execPath, [authNewTabContinuitySmoke], { stdio: 'pipe' });
+  } catch (e) {
+    const msg = (e.stdout ? e.stdout.toString() : e.message).slice(-400);
+    errors.push(`smoke-auth-new-tab-continuity.mjs failed\n${msg}`);
+  }
+}
+
 const responsesLoadingStatesSmoke = path.join(root, 'scripts', 'smoke-responses-loading-states.mjs');
 if (exists(responsesLoadingStatesSmoke)) {
   try {

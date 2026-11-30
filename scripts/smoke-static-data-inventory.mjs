@@ -61,6 +61,7 @@ const CLEARED = [
   'bazardrive.order_form.v1', 'bazardrive.ride_orders.v1',
   'bazardrive.driver_receipts.v1', 'bazardrive.driver_offers.v1',
   'bazardrive.order_overlay.v1', 'bazardrive.myposts.v1', 'profileTripDemo',
+  'bazardrive.inbox_read.v1',
 ];
 // NOT_CLEARED — untouched by clearUserScopedStorage().
 //   documented:true  → must appear in storage_boundary.js's audit comment.
@@ -70,8 +71,10 @@ const NOT_CLEARED = [
   { key: 'bazardrive.user.v1', documented: true },            // reset by auth flow (user.reset)
   { key: 'bazardrive.smoke_role.v1', documented: true, session: true }, // reset by auth flow (clearSmokeRole)
   { key: 'bazardrive.auth.rejected_projection.v1', documented: false, session: true }, // tab-local auth orchestration marker
+  { key: 'bazardrive.auth.confirmed.v1', documented: true },  // ownerVersion pointer of the last server-confirmed auth record; no credential
   { key: 'bazardrive.posts.v1', documented: true },           // global cache, survives
   { key: 'bazardrive.map_prefs.v1', documented: true },       // device pref, survives
+  { key: 'bazardrive.theme.v1', documented: true },           // device pref (theme.js), survives
   { key: 'bazardrive.debug.publish', documented: true },      // dev flag, survives
   { key: 'bazardrive.ops.mel.v1', documented: false },        // dev tooling, out of boundary
   { key: 'bd-reloading', documented: false, session: true },  // transient SW reload flag (sw-update.js)

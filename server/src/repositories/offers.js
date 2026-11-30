@@ -4,12 +4,22 @@
 // for its owner. The accepted/rejected transitions are R05 (/select); the TTL→expired sweep is a
 // future job. NUMERIC `price` is passed as a JS number (or null).
 
-// Idempotent create: insert a fresh 'sent' offer; on the (order_id, driver_id) conflict, RE-SEND
-// only a previously 'withdrawn' offer (flip to 'sent', bump updated_at) — preserving its details
-// and original expires_at, mirroring the client sendDriverOffer. When the existing offer is
-// already 'sent' or terminal (accepted/rejected/expired) the conflict is a NO-OP and RETURNING is
-// empty (the caller reads the existing row back). Returns the upserted row, or undefined on a
-// no-op conflict.
+// One offer per (order_id, driver_id): insert a fresh 'sent' offer; on the conflict, a still-open
+// offer ('sent', or a 'withdrawn' one being re-sent) takes the details of THIS request (#1176).
+// A driver revising their bid must not get a success answer while the passenger keeps seeing —
+// and the ride keeps being priced at — the first one. Only the details the request carries are
+// replaced (COALESCE), so a retry of the same payload changes nothing and a partial re-send (just
+// a new price) keeps the name, car and message already stored. The original expires_at is kept:
+// revising is not a way to extend an offer's life. A terminal offer (accepted/rejected/expired)
+// is never touched: the conflict is a NO-OP and RETURNING is empty (the caller reads the existing
+// row back). The caller holds the order's FOR UPDATE lock and has checked it is still CREATED,
+// so a revision can never land after /select. Returns the row, or undefined on a no-op conflict.
+//
+// #1188 — one terminal offer IS re-sendable: an offer rejected because the passenger changed the
+// order's price (rejected_by = 'passenger_edit'). The driver offers again on the new price, so that
+// re-send is a NEW bid: it takes this request's price and message as they are (the old ones were
+// for another price), a fresh expires_at, and drops the rejection marks. Any re-send also clears
+// previous_terms_at — the driver has answered the order as it now stands.
 export async function upsertOffer(db, o) {
   const { rows } = await db.query(
     `INSERT INTO offers
@@ -17,8 +27,24 @@ export async function upsertOffer(db, o) {
         vehicle_model, vehicle_color, vehicle_plate)
      VALUES ($1, $2, $3, 'sent', $4, $5, $6, $7, $8, $9, now() + make_interval(mins => $10::int), $11, $12, $13)
      ON CONFLICT (order_id, driver_id) DO UPDATE
-       SET status = 'sent', updated_at = now()
-       WHERE offers.status = 'withdrawn'
+       SET status = 'sent', updated_at = now(),
+           driver_name   = COALESCE(EXCLUDED.driver_name, offers.driver_name),
+           car           = COALESCE(EXCLUDED.car, offers.car),
+           rating        = COALESCE(EXCLUDED.rating, offers.rating),
+           eta_min       = COALESCE(EXCLUDED.eta_min, offers.eta_min),
+           price         = CASE WHEN offers.status = 'rejected' THEN EXCLUDED.price
+                                ELSE COALESCE(EXCLUDED.price, offers.price) END,
+           message       = CASE WHEN offers.status = 'rejected' THEN EXCLUDED.message
+                                ELSE COALESCE(EXCLUDED.message, offers.message) END,
+           vehicle_model = COALESCE(EXCLUDED.vehicle_model, offers.vehicle_model),
+           vehicle_color = COALESCE(EXCLUDED.vehicle_color, offers.vehicle_color),
+           vehicle_plate = COALESCE(EXCLUDED.vehicle_plate, offers.vehicle_plate),
+           expires_at    = CASE WHEN offers.status = 'rejected' THEN EXCLUDED.expires_at
+                                ELSE offers.expires_at END,
+           previous_terms_at = NULL,
+           rejected_by = NULL, rejected_reason = NULL, rejected_at = NULL
+       WHERE offers.status IN ('sent', 'withdrawn')
+          OR (offers.status = 'rejected' AND offers.rejected_by = 'passenger_edit')
      RETURNING *`,
     [o.legacyId, o.orderId, o.driverId, o.driverName, o.car, o.rating, o.etaMin, o.price, o.message, o.ttlMin,
       o.vehicleModel ?? null, o.vehicleColor ?? null, o.vehiclePlate ?? null],
@@ -92,6 +118,36 @@ export async function rejectOpenOffersOnOrderCancel(db, orderId) {
     `UPDATE offers
         SET status = 'rejected', rejected_by = 'passenger_cancel',
             rejected_reason = 'order_canceled_by_passenger', rejected_at = now(), updated_at = now()
+      WHERE order_id = $1 AND status = 'sent'
+      RETURNING id`,
+    [orderId],
+  );
+  return rows;
+}
+
+// #1188 — the owner changed the order's PRICE: every still-open offer was a bid against the old
+// price, so it is rejected with its own marks (an earlier previous-terms mark goes with it: the
+// offer is no longer open). Unlike any other rejection this one is re-sendable (upsertOffer): the
+// driver offers again on the new price.
+export async function rejectOpenOffersOnOrderPriceChange(db, orderId) {
+  const { rows } = await db.query(
+    `UPDATE offers
+        SET status = 'rejected', rejected_by = 'passenger_edit',
+            rejected_reason = 'order_price_changed', rejected_at = now(), updated_at = now(),
+            previous_terms_at = NULL
+      WHERE order_id = $1 AND status = 'sent'
+      RETURNING id`,
+    [orderId],
+  );
+  return rows;
+}
+
+// #1188 — the owner changed the time or the comment (not the price): the open offers stay
+// selectable, marked as made for the previous terms. updated_at is NOT bumped — it stays the time
+// the driver last sent the offer. Cleared when the driver sends it again (upsertOffer).
+export async function markOpenOffersPreviousTerms(db, orderId) {
+  const { rows } = await db.query(
+    `UPDATE offers SET previous_terms_at = now()
       WHERE order_id = $1 AND status = 'sent'
       RETURNING id`,
     [orderId],

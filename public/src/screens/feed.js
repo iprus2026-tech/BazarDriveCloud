@@ -2,16 +2,19 @@ import { listFeedPosts } from '../mock_api.js';
 import { loadResource } from '../data_layer.js';
 import { escapeHtml } from '../util.js';
 import { go } from '../router.js';
-import { user } from '../state.js';
+import { user, refreshDriverLineOff } from '../state.js';
 import {
   canAcceptOrder,
   canAcceptPassengerRequest,
   canManageOwnOrder,
   acceptPassengerRequestFromPost,
   acceptCanonicalRideOrder,
+  isDriverMode,
 } from '../ride_actions.js';
 import { applySmokeRole } from '../smoke_role.js';
 import { isBackendEnabled } from '../api_config.js';
+import { busyDriverRide } from '../driver_current_trip.js';
+import { ownOfferLabel } from '../response_store.js';
 
 const CATS = [
   { key: 'all',          label: 'Всё' },
@@ -42,7 +45,53 @@ function feedDateLabel(now = new Date()) {
 // only on a successful reload (guarded by onlyIfState), reports server_error
 // with the guarded onRetry on failure, and falls back to [] so the feed's own
 // empty state is preserved (the overlay is additive).
+// #1185 — the router sends every path it has no screen for to this loader («the /feed fallback»)
+// and leaves the address as typed. The feed used to render under that wrong address as if
+// nothing had happened. This loader now answers such a path with a not-found state: what was
+// typed, and one way out. The bare root forms (an empty hash, `#/`) are the app's home and still
+// show the feed. Routing itself is unchanged — the router still resolves an unknown path to the
+// /feed loader and reports the rendered route as /feed.
+const HOME_PATHS = new Set(['', '/', '/feed']);
+
+export function unknownRoutePath(hash) {
+  const raw = typeof hash === 'string' ? hash : ((typeof location !== 'undefined' && location.hash) || '');
+  const path = raw.replace(/^#/, '').split('?')[0];
+  return HOME_PATHS.has(path) ? null : path;
+}
+
+const NOT_FOUND_PATH_MAX = 60;
+
+// The address as a person reads it: percent-escapes decoded when they decode cleanly, cut to a
+// line's length. It is only ever shown as text (escaped at the call site).
+export function readableRoutePath(path) {
+  let text = String(path ?? '');
+  try { text = decodeURIComponent(text); } catch { /* a stray «%» — show it as typed */ }
+  return text.length > NOT_FOUND_PATH_MAX ? `${text.slice(0, NOT_FOUND_PATH_MAX)}…` : text;
+}
+
+function notFoundView(path) {
+  const shown = readableRoutePath(path);
+  const root = document.createElement('section');
+  root.className = 'screen screen--not-found';
+  root.dataset.state = 'not-found';
+  root.innerHTML = `
+    <header class="bd-topbar">
+      <div class="bd-topbar__titles"><h1 class="bd-topbar__title">Страница не найдена</h1></div>
+    </header>
+    <div class="bd-scroll">
+      <div class="bd-empty not-found" role="status">
+        <div class="bd-empty__title">Такой страницы нет</div>
+        <p class="not-found__text">Адрес <span class="not-found__path">${escapeHtml(shown)}</span> не ведёт ни на один экран. Возможно, ссылка устарела или в ней опечатка.</p>
+        <button type="button" class="bd-btn primary not-found__cta" data-action="not-found-feed">В ленту</button>
+      </div>
+    </div>`;
+  root.querySelector('[data-action="not-found-feed"]').addEventListener('click', () => go('/feed'));
+  return root;
+}
+
 export default function feed(renderContext) {
+  const unknownPath = unknownRoutePath();
+  if (unknownPath !== null) return notFoundView(unknownPath);
   const guestReadOnly = renderContext?.guestReadOnly === true;
   // BD-FEED-01 — return the screen shell synchronously and load in the
   // background (refreshList) so the feed paints a loading skeleton immediately
@@ -53,6 +102,7 @@ export default function feed(renderContext) {
   const onFeedRetry = () => { refreshList(true); };
   let posts = [];
   let activeKey = 'all';
+  let query = '';
   const subtitle = `${feedLocationLabel(user.get())} · ${feedDateLabel()}`;
 
   const root = document.createElement('section');
@@ -65,7 +115,7 @@ export default function feed(renderContext) {
         <p class="bd-topbar__sub">${escapeHtml(subtitle)}</p>
       </div>
       <div class="feed-topbar-actions">
-        <button class="bd-iconbtn" type="button" data-noop aria-label="Поиск">
+        <button class="bd-iconbtn" type="button" id="feed-search-toggle" aria-label="Поиск" aria-expanded="false" aria-controls="feed-search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="20" height="20">
             <circle cx="11" cy="11" r="8"/>
@@ -74,6 +124,12 @@ export default function feed(renderContext) {
         </button>
       </div>
     </div>
+    <div class="rules-v2-search feed-search" id="feed-search" hidden>
+      <span class="rules-v2-search__ic">${SEARCH_ICON}</span>
+      <input id="feed-search-input" class="rules-v2-search__input" type="text" autocomplete="off" enterkeyhint="search"
+        placeholder="Маршрут, автор или текст" aria-label="Поиск по ленте">
+      <button type="button" class="rules-v2-search__clear" id="feed-search-clear" aria-label="Очистить поиск">×</button>
+    </div>
     <div class="feed-chip-row" role="group" aria-label="Категории">
       ${CATS.map((c, i) =>
         `<button class="feed-chip${i === 0 ? ' active' : ''}" data-cat="${escapeHtml(c.key)}"
@@ -81,6 +137,7 @@ export default function feed(renderContext) {
       ).join('')}
     </div>
     <div class="bd-scroll feed-list" role="feed"></div>
+    <div class="feed-toast" id="feed-toast" role="status" aria-live="polite" hidden></div>
   `;
 
   const chipRow  = root.querySelector('.feed-chip-row');
@@ -91,6 +148,9 @@ export default function feed(renderContext) {
   // until then.
   const guestSignIn = guestReadOnly && isBackendEnabled();
   if (guestSignIn) chipRow.hidden = true;
+  // Nothing to search either: the list is the sign-in prompt, and a repaint from the search
+  // field would replace it with an empty-feed state.
+  if (guestSignIn) root.querySelector('#feed-search-toggle').hidden = true;
 
   function renderSignIn() {
     feedList.setAttribute('aria-busy', 'false');
@@ -129,8 +189,11 @@ export default function feed(renderContext) {
   }
 
   function renderList() {
+    if (guestSignIn) return renderSignIn();
     feedList.setAttribute('aria-busy', 'false');
+    const q = normalizeQuery(query);
     const items = posts.filter((p) => {
+      if (q && !postMatchesQuery(p, q)) return false;
       if (activeKey === 'all')       return true;
       if (activeKey === 'passenger') return p.type === 'trip' && p.passenger === true;
       if (activeKey === 'trip')      return p.type === 'trip' && !p.passenger;
@@ -148,10 +211,76 @@ export default function feed(renderContext) {
            <div class="bd-empty__title">Пока нет публикаций</div>
            <p>Здесь появятся поездки, попутчики и объявления.</p>
          </div>`
-      : `<div class="bd-empty">
-           <div class="bd-empty__title">Ничего не найдено</div>
-           <p>Попробуйте сменить фильтр.</p>
-         </div>`;
+      : q
+        ? `<div class="bd-empty">
+             <div class="bd-empty__title">Ничего не найдено</div>
+             <p>По запросу «${escapeHtml(query.trim())}» публикаций нет. Измените запрос или фильтр.</p>
+             <button type="button" class="bd-btn sm feed-search__reset" data-feed-search-reset>Сбросить поиск</button>
+           </div>`
+        : `<div class="bd-empty">
+             <div class="bd-empty__title">Ничего не найдено</div>
+             <p>Попробуйте сменить фильтр.</p>
+           </div>`;
+  }
+
+  // BD-FEED-SEARCH-01 — a real client-side filter over the loaded posts (route, author,
+  // title, text, tags, price). It composes with the category chips and has its own
+  // no-results state; closing the field clears the query.
+  const searchToggle = root.querySelector('#feed-search-toggle');
+  const searchWrap   = root.querySelector('#feed-search');
+  const searchInput  = root.querySelector('#feed-search-input');
+  function applyQuery(value) {
+    query = value;
+    searchWrap.classList.toggle('rules-v2-search--active', query.trim().length > 0);
+    renderList();
+  }
+  function setSearchOpen(open) {
+    searchWrap.hidden = !open;
+    searchToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    searchToggle.classList.toggle('active', open);
+    if (open) searchInput.focus();
+    else if (query) { searchInput.value = ''; applyQuery(''); }
+  }
+  searchToggle.addEventListener('click', () => setSearchOpen(searchWrap.hidden));
+  searchInput.addEventListener('input', () => applyQuery(searchInput.value));
+  function resetSearch() {
+    searchInput.value = '';
+    applyQuery('');
+    searchInput.focus();
+  }
+  root.querySelector('#feed-search-clear').addEventListener('click', resetSearch);
+
+  // BD-FEED-SHARE-01 — «Поделиться» hands the post link to the system share sheet, or
+  // copies it when the browser has none; the toast says which one happened.
+  const toastEl = root.querySelector('#feed-toast');
+  let toastTimer = null;
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
+  }
+  async function sharePost(postId) {
+    const post = posts.find((p) => String(p.id) === String(postId));
+    if (!post) return;
+    const url = postShareUrl(post.id);
+    const title = cardLabel(post).replace(/^Открыть: /, '');
+    try {
+      if (typeof navigator.share === 'function') {
+        await navigator.share({ title, url });
+        return;
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        toast('Ссылка скопирована');
+        return;
+      }
+      toast('Не удалось поделиться: скопируйте ссылку из адресной строки публикации');
+    } catch (err) {
+      // A dismissed share sheet is the user's choice, not a failure.
+      if (err && err.name === 'AbortError') return;
+      toast('Не удалось поделиться. Попробуйте ещё раз');
+    }
   }
 
   chipRow.addEventListener('click', (e) => {
@@ -170,9 +299,18 @@ export default function feed(renderContext) {
   // and the role-aware getCreateEntryRoute, including passenger smoke intent.
 
   feedList.addEventListener('click', (e) => {
+    if (e.target.closest('[data-feed-search-reset]')) {
+      resetSearch();
+      return;
+    }
     const actionBtn = e.target.closest('[data-action]');
     if (actionBtn) {
       const postId = actionBtn.dataset.postId;
+
+      if (actionBtn.dataset.action === 'share') {
+        void sharePost(postId);
+        return;
+      }
 
       if (actionBtn.dataset.action === 'respond') {
         go(postId ? `/respond?postId=${encodeURIComponent(postId)}` : '/respond');
@@ -199,9 +337,21 @@ export default function feed(renderContext) {
         // BD-SMOKE-ROLE-01 — gate the driver accept on the per-tab effective
         // role so a passenger smoke tab cannot execute the accept flow even if
         // the shared persisted role is driver.
+        // #1185 — the card was rendered «Принять заказ» for a driver on the line; if «На линии» was
+        // switched off since (also in another tab — user.get() is this tab's cache), say so.
+        if (refreshDriverLineOff()) {
+          toast('Вы не на линии. Выйдите на линию, чтобы принять заказ');
+          return;
+        }
         const u = applySmokeRole(user.get());
         const post = posts.find((p) => String(p.id) === String(postId));
         if (!canAcceptPassengerRequest(u, post)) return;
+        // One ride at a time: an unfinished ride is reopened instead of accepting another.
+        const busy = busyDriverRide();
+        if (busy) {
+          go(`/active-ride?role=driver&tripId=${encodeURIComponent(busy.tripId)}`);
+          return;
+        }
 
         // BD-RIDE-ORDER-UNIFY-01 PR3 — Canonical ride-order projections
         // accept through the shared store so the underlying order flips
@@ -233,19 +383,38 @@ export default function feed(renderContext) {
     // action buttons need JS, handled above.
   });
 
-  // BD-FEED-01 — the search, post-menu (⋮), like, comment and share controls are
-  // intentional UI-only stubs (no backend / target screen yet). Mark them
-  // data-noop and swallow their click so they are explicit no-ops, not mistaken
-  // for broken wiring (mirrors the rules.js data-noop convention).
-  root.addEventListener('click', (e) => {
-    if (e.target.closest('[data-noop]')) e.preventDefault();
-  });
+  // #1186 — the post menu (⋮), like and comment controls were enabled stubs: they looked
+  // tappable and did nothing. By the owner's decision they are not rendered until the features
+  // exist (see renderCardHeader / renderPostActions); every control on a card now does something.
 
   refreshList(false);
   return root;
 }
 
 // ── Helpers ────────────────────────────────────────────────────
+
+const SEARCH_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="20" height="20">
+  <circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>`;
+
+function normalizeQuery(value) {
+  return String(value || '').trim().toLocaleLowerCase('ru-RU').replace(/ё/g, 'е');
+}
+
+// A post matches when every word of the query occurs somewhere in its visible text.
+export function postMatchesQuery(p, normalizedQuery) {
+  if (!normalizedQuery) return true;
+  const haystack = normalizeQuery([
+    p.author, p.role, p.title, p.body, p.from, p.to, p.when, p.price,
+    ...(Array.isArray(p.tags) ? p.tags : []),
+  ].filter(Boolean).join(' '));
+  return normalizedQuery.split(/\s+/).every((word) => haystack.includes(word));
+}
+
+function postShareUrl(postId) {
+  const { origin, pathname } = window.location;
+  return `${origin}${pathname}#/post?id=${encodeURIComponent(postId)}`;
+}
 
 function initial(name) {
   return name ? String(name).trim().charAt(0).toUpperCase() : '?';
@@ -294,35 +463,15 @@ function renderCardHeader(p) {
         <div class="feed-card-header__name">${escapeHtml(p.author || '—')}</div>
         <div class="feed-card-header__meta">${escapeHtml(meta)}</div>
       </div>
-      <button class="feed-card-menu" type="button" data-noop aria-label="Меню поста">
-        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" width="18" height="18">
-          <circle cx="5" cy="12" r="2"/>
-          <circle cx="12" cy="12" r="2"/>
-          <circle cx="19" cy="12" r="2"/>
-        </svg>
-      </button>
     </div>
   `;
 }
 
+// #1186 — share is the one post action that exists. Like and comment come back with their features.
 function renderPostActions(p) {
   return `
     <div class="feed-post-actions">
-      <button class="feed-post-actions__btn" type="button" data-noop aria-label="Нравится: ${escapeHtml(String(p.likes || 0))}">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
-             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="18" height="18">
-          <path d="M20.84 4.61a5.5 5.5 0 00-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 00-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 000-7.78z"/>
-        </svg>
-        ${escapeHtml(String(p.likes || 0))}
-      </button>
-      <button class="feed-post-actions__btn" type="button" data-noop aria-label="Комментарии: ${escapeHtml(String(p.comments || 0))}">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
-             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="18" height="18">
-          <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
-        </svg>
-        ${escapeHtml(String(p.comments || 0))}
-      </button>
-      <button class="feed-post-actions__btn feed-post-actions__share" type="button" data-noop aria-label="Поделиться">
+      <button class="feed-post-actions__btn feed-post-actions__share" type="button" data-action="share" data-post-id="${escapeHtml(p.id || '')}" aria-label="Поделиться">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="18" height="18">
           <circle cx="18" cy="5" r="3"/>
@@ -375,8 +524,15 @@ function renderTripCard(p, guestReadOnly = false) {
     ctaAttrs = `data-action="accept-order" data-post-id="${postId}" aria-label="Принять заказ"`;
     ctaLabel = 'Принять заказ';
   } else if (p.passenger) {
-    ctaAttrs = `data-action="respond" data-post-id="${postId}" aria-label="Откликнуться на заявку попутчика"`;
-    ctaLabel = 'Откликнуться';
+    // #1176 — a driver who already responded from this device sees their offer, and the same
+    // tap opens it for editing.
+    // #1188 — the post's edit stamps say whether that offer still answers the order's terms.
+    const mine = !guestReadOnly && isDriverMode(u) ? ownOfferLabel(p) : '';
+    ctaAttrs = `data-action="respond" data-post-id="${postId}" aria-label="${mine ? 'Изменить своё предложение' : 'Откликнуться на заявку попутчика'}"`;
+    ctaLabel = mine ? escapeHtml(mine) : 'Откликнуться';
+  } else if (!guestReadOnly && canManageOwnOrder(p, u)) {
+    // The author's own trip offer: nobody to write to, so no CTA (the card still opens).
+    ctaAttrs = null;
   } else {
     ctaAttrs = `data-action="chat" data-post-id="${postId}" aria-label="Написать водителю"`;
     ctaLabel = 'Написать водителю';
@@ -405,9 +561,9 @@ function renderTripCard(p, guestReadOnly = false) {
         ${p.price ? `<div class="feed-trip-price">${escapeHtml(p.price)}</div>` : ''}
       </div>
       ${p.body ? `<p class="feed-card-body">${escapeHtml(p.body)}</p>` : ''}
-      <button class="bd-btn primary feed-card-cta" type="button" ${ctaAttrs}>
+      ${ctaAttrs ? `<button class="bd-btn primary feed-card-cta" type="button" ${ctaAttrs}>
         ${ctaLabel}
-      </button>
+      </button>` : ''}
       ${renderPostActions(p)}
     </article>
   `;

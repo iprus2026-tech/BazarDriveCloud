@@ -5,24 +5,28 @@
 // localStorage and the success state confirms it visually.
 
 import { escapeHtml } from '../util.js';
-import { go } from '../router.js';
+import { go, setPendingAction } from '../router.js';
 import { createMapShell } from '../mapbox/map_shell.js';
 import { user } from '../state.js';
-import { createRideOrder, LOCAL_USER_ID } from '../mock_api.js';
+import {
+  createRideOrder, findOwnOpenOrderForRoute, LOCAL_USER_ID,
+  getOrderById, isOwnLocalOrder, updateOwnOrderTerms, ORDER_NOT_EDITABLE,
+} from '../mock_api.js';
 import { routeEstimateFor } from './route_picker.js';
 import { roleGateCode, ROLE_GATE_TEXT, PROFILE_CTA_LABEL, PASSENGER_ROLE_REQUIRED } from '../role_gate.js';
 import { enrichOrderPointWithCoords, maskPassengerPhone, shortRideNumber } from '../passenger_order_utils.js';
 
 const ROUTE_DRAFT_KEY = 'bazardrive.route_draft.v1';
 const FORM_DRAFT_KEY = 'bazardrive.order_form.v1';
-const STORAGE_LABEL = 'localStorage';
 
 const STATE = {
   VALID: 'valid',
   MISSING: 'missing',
 };
 
-const PHONE_FALLBACK = '+7 (905) ··· 12-34';
+// #1179 — no placeholder number: a profile without a phone says so. The old fallback
+// «+7 (905) ··· 12-34» was shown as the user's own and stored on the order.
+const NO_PHONE_LABEL = 'Телефон не указан';
 const COMMENT_LIMIT = 200;
 const PRICE_STEP = 50;
 const PRICE_MIN = 0;
@@ -132,6 +136,14 @@ function scrollFeedbackIntoView(root) {
 
 let formHydrated = false;
 let routeFingerprint = null;
+// #1188 — the order being edited (`/order-map-draft?orderId=<id>`), or null for a new order. While
+// it is set the form holds that order's terms: nothing is read from or written to the new-order
+// draft (FORM_DRAFT_KEY), and the route is fixed — another route is a new order.
+let editing = null;
+// The form last held an edited order's terms: the next new-order entry starts from defaults.
+let formHeldEdit = false;
+// #1185 — the route note last offered as the comment (null: none offered yet). See applyRouteNote().
+let appliedRouteNote = null;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -189,6 +201,7 @@ function hydrateForm() {
     }
     if (isFiniteNumber(parsed.price)) form.price = clampPrice(parsed.price);
     if (typeof parsed.fingerprint === 'string') routeFingerprint = parsed.fingerprint;
+    if (typeof parsed.routeNote === 'string') appliedRouteNote = parsed.routeNote;
   } catch {
     // ignore — fall back to defaults.
   }
@@ -207,7 +220,35 @@ function syncRouteFingerprint(draft) {
   routeFingerprint = fp;
 }
 
+// #1185 — the entrance / comment typed with a manually entered address («Подъезд 3, домофон 28#»)
+// is meant for the driver, and the order comment is what reaches the driver. The note of the
+// pickup (and, marked «Куда:», of the dropoff) is offered as the comment once per note: it fills
+// an empty comment, or replaces the previous offer when the passenger has not edited it. Text the
+// passenger typed is never overwritten, and a comment they cleared is not filled again.
+export function routeNoteOf(draft) {
+  const text = (point) => (point && typeof point.note === 'string' ? point.note.trim() : '');
+  const pickup = text(draft?.pickup);
+  const dropoff = text(draft?.dropoff);
+  return [pickup, dropoff ? `Куда: ${dropoff}` : ''].filter(Boolean).join(' · ').slice(0, COMMENT_LIMIT);
+}
+
+// The rule itself, as data: `applied` is the note last offered (null — none yet), `comment` the
+// field as it stands. Returns the pair to keep.
+export function offerRouteNote({ note, applied, comment }) {
+  if (note === (applied ?? '')) return { applied, comment };
+  const untouched = !comment.trim() || comment === applied;
+  return { applied: note, comment: untouched ? note : comment };
+}
+
+function applyRouteNote(draft) {
+  if (!draft) return;
+  const next = offerRouteNote({ note: routeNoteOf(draft), applied: appliedRouteNote, comment: form.comment });
+  appliedRouteNote = next.applied;
+  form.comment = next.comment;
+}
+
 function persistForm() {
+  if (editing) return;
   try {
     if (typeof localStorage === 'undefined') return;
     localStorage.setItem(FORM_DRAFT_KEY, JSON.stringify({
@@ -217,6 +258,7 @@ function persistForm() {
       price: form.price,
       comment: form.comment,
       fingerprint: routeFingerprint,
+      routeNote: appliedRouteNote,
     }));
   } catch {
     // fail soft
@@ -238,6 +280,7 @@ function clearFormDraft() {
   form.errors = [];
   form.notice = null;
   formHydrated = false;
+  appliedRouteNote = null;
 }
 
 // BD-AUTH-BOUNDARY-01 — wiped on local logout / reset so the next
@@ -278,6 +321,92 @@ function formatDate(iso) {
   return `${d}.${m}.${y}`;
 }
 
+// #1185 — local calendar date as YYYY-MM-DD (the date input's own format and time zone).
+function todayIso(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+// A malformed date/time is not "past" here — the empty-field rule owns that case.
+export function isPastSchedule(date, time, now = new Date()) {
+  const at = new Date(`${date}T${time}`);
+  return Number.isFinite(at.getTime()) && at.getTime() < now.getTime();
+}
+
+function hashParam(name) {
+  try {
+    const hash = (typeof window !== 'undefined' && window.location && window.location.hash) || '';
+    const qi = hash.indexOf('?');
+    return qi === -1 ? null : new URLSearchParams(hash.slice(qi + 1)).get(name);
+  } catch {
+    return null;
+  }
+}
+
+// #1188 — the comment as the ride reads it: the order's own, else the passenger snapshot's.
+function orderComment(order) {
+  const own = typeof order?.comment === 'string' ? order.comment.trim() : '';
+  if (own) return own;
+  return typeof order?.passenger?.comment === 'string' ? order.passenger.comment.trim() : '';
+}
+
+const ISO_MINUTE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/;
+
+// The form fields an edited order opens with. A «later» order whose time is not a timestamp (a
+// composer order keeps free text) opens with empty date/time fields, so the passenger sets one.
+export function editFormFromOrder(order) {
+  const later = order?.scheduledMode === 'later';
+  const at = later && typeof order.scheduledAt === 'string' ? ISO_MINUTE.exec(order.scheduledAt.trim()) : null;
+  const price = Number(order?.estimatedPrice);
+  return {
+    mode: later ? 'later' : 'now',
+    date: at ? at[1] : '',
+    time: at ? at[2] : '',
+    price: Number.isFinite(price) && price > 0 ? clampPrice(price) : null,
+    comment: orderComment(order).slice(0, COMMENT_LIMIT),
+  };
+}
+
+// What an edit changes, as the PATCH body: only the fields that differ from what the form opened
+// with (editFormFromOrder) — so a value the form had to normalize to show it (a comment over the
+// form's 200 characters, a price over its range or with kopecks) is not sent back unless the
+// passenger edits that very field; an untouched «now» order sends no new time either. Labels are
+// never sent — the record keeper makes the price label and drops a stale time label. `{}` means
+// nothing changed.
+export function orderEditTerms(order, fields, now = new Date()) {
+  const terms = {};
+  const before = editFormFromOrder(order);
+  if (fields.price != null && fields.price !== before.price) {
+    terms.estimatedPrice = fields.price;
+  }
+  if (fields.mode !== before.mode) {
+    terms.scheduledMode = fields.mode;
+    terms.scheduledAt = fields.mode === 'later' ? `${fields.date}T${fields.time}:00` : now.toISOString();
+  } else if (fields.mode === 'later' && `${fields.date}T${fields.time}` !== `${before.date}T${before.time}`) {
+    terms.scheduledAt = `${fields.date}T${fields.time}:00`;
+  }
+  const comment = String(fields.comment ?? '').trim();
+  if (comment !== before.comment.trim()) terms.comment = comment;
+  return terms;
+}
+
+// The route draft of an edited order: its own points; no estimate is shown (the price is the
+// order's, not a new quote).
+function draftFromOrder(order) {
+  return {
+    pickup: order.pickup,
+    dropoff: order.dropoff,
+    distanceKm: isFiniteNumber(order.distanceKm) && order.distanceKm > 0 ? order.distanceKm : null,
+    durationMin: isFiniteNumber(order.durationMin) && order.durationMin > 0 ? order.durationMin : null,
+    estimatedPrice: null,
+  };
+}
+
+// An order this form may edit: the caller's own, still open (no driver, not canceled).
+function editableOrder(order) {
+  return isOwnLocalOrder(order) && order.status === 'CREATED' && isValidPoint(order.pickup) && isValidPoint(order.dropoff);
+}
+
 function validate(draft) {
   const errors = [];
   if (form.mode === 'later') {
@@ -287,13 +416,22 @@ function validate(draft) {
         copy: 'Укажите время поездки',
         path: 'order.schedule',
       });
+    } else if (isPastSchedule(form.date, form.time)) {
+      // #1185 — «Позже» is a time ahead of now.
+      errors.push({
+        key: 'schedule',
+        copy: 'Это время уже прошло. Выберите время позже текущего',
+        path: 'order.schedule',
+      });
     }
   }
   const price = currentPrice(draft);
-  if (price == null || price <= 0) {
+  // #1188 — an edited order with no budget («По договорённости») may keep having none.
+  const keepsNoBudget = editing && !(Number(editing.estimatedPrice) > 0) && (price == null || price === 0);
+  if ((price == null || price <= 0) && !keepsNoBudget) {
     errors.push({
       key: 'price',
-      copy: hasEstimate(draft) ? 'Проверьте цену или контакт' : 'Укажите цену поездки',
+      copy: hasEstimate(draft) ? 'Проверьте цену поездки' : 'Укажите цену поездки',
       path: 'order.price',
     });
   }
@@ -301,20 +439,20 @@ function validate(draft) {
 }
 
 // ── Render: topbar ────────────────────────────────────────────
-function renderTopbar(stateLabel, tone = 'draft') {
+function renderTopbar(stateLabel, tone = 'draft', title = 'Новый заказ') {
   const topbar = document.createElement('div');
   topbar.className = 'bd-topbar omd-topbar';
   topbar.dataset.pill = tone;
   topbar.innerHTML = `
     <button class="bd-iconbtn omd-topbar__back" type="button" data-action="back"
-            aria-label="Назад к предпросмотру">
+            aria-label="${editing ? 'Назад к заказу' : 'Назад к предпросмотру'}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M15 18l-6-6 6-6"/>
       </svg>
     </button>
     <div class="bd-topbar__titles">
-      <h1 class="bd-topbar__title">Новый заказ</h1>
+      <h1 class="bd-topbar__title">${escapeHtml(title)}</h1>
       <p class="bd-topbar__sub omd-topbar__sub">${escapeHtml(stateLabel)}</p>
     </div>
     <button class="bd-iconbtn omd-topbar__close" type="button" data-action="close"
@@ -392,15 +530,16 @@ function renderRouteSummary(draft) {
           <div class="omd-route__value">${escapeHtml(draft.dropoff.label)}</div>
         </div>
       </div>
-      <button class="bd-iconbtn omd-route__edit" type="button" data-action="edit-route"
+      ${editing ? '' : `<button class="bd-iconbtn omd-route__edit" type="button" data-action="edit-route"
               aria-label="Изменить маршрут">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 20h9"/>
           <path d="M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4 12.5-12.5z"/>
         </svg>
-      </button>
+      </button>`}
     </div>
+    ${editing ? '<p class="omd-route__fixed">Маршрут заказа не меняется. Для другого маршрута создайте новый заказ.</p>' : ''}
 
     ${hasEstimate(draft) ? `<dl class="omd-metrics" aria-label="Параметры маршрута">
       <div class="omd-metric">
@@ -456,7 +595,7 @@ function renderScheduleFields() {
       <label class="omd-schedule-field">
         <span class="omd-schedule-field__label">ДАТА</span>
         <input class="omd-input" type="date" data-input="date"
-               value="${escapeHtml(form.date)}"
+               value="${escapeHtml(form.date)}" min="${todayIso()}"
                aria-label="Дата поездки">
       </label>
       <label class="omd-schedule-field">
@@ -523,7 +662,11 @@ function renderCommentField() {
 
 function renderPhoneRow() {
   const u = user.get();
-  const phone = maskPassengerPhone(u.phone, PHONE_FALLBACK);
+  const masked = maskPassengerPhone(u.phone, '');
+  const phone = masked || NO_PHONE_LABEL;
+  const hint = masked ? 'Телефон из профиля будет показан водителю'
+    : (u.onboarded ? 'Добавьте номер в профиле, чтобы водитель мог связаться с вами'
+      : 'Номер появится после регистрации — она понадобится для публикации');
   return `
     <div class="omd-phone">
       <div class="omd-phone__icon" aria-hidden="true">
@@ -534,9 +677,9 @@ function renderPhoneRow() {
       </div>
       <div class="omd-phone__body">
         <div class="omd-phone__value">${escapeHtml(phone)}</div>
-        <div class="omd-phone__hint">Телефон из профиля будет показан водителю</div>
+        <div class="omd-phone__hint">${escapeHtml(hint)}</div>
       </div>
-      <button class="omd-phone__edit" type="button" data-action="edit-phone">Изменить</button>
+      <button class="omd-phone__edit" type="button" data-action="edit-phone">${masked ? 'Изменить' : 'Добавить'}</button>
     </div>
   `;
 }
@@ -548,7 +691,6 @@ function renderErrors() {
       <span class="omd-error__dot" aria-hidden="true"></span>
       <div class="omd-error__body">
         <div class="omd-error__copy">${escapeHtml(err.copy)}</div>
-        <code class="omd-error__path">${escapeHtml(err.path)}</code>
       </div>
     </li>
   `).join('');
@@ -598,12 +740,31 @@ function renderLockHint() {
         <rect x="3" y="11" width="18" height="11" rx="2"/>
         <path d="M7 11V7a5 5 0 0110 0v4"/>
       </svg>
-      <span>Водитель увидит маршрут, цену и комментарий перед принятием заказа.</span>
+      <span>${editing
+        ? 'Новая цена отклонит отклики водителей — они смогут предложить снова. Новое время или комментарий водители увидят, их отклики останутся.'
+        : 'Водитель увидит маршрут, цену и комментарий перед принятием заказа.'}</span>
     </div>
   `;
 }
 
+// #1188 — the edit form saves in place: no route change, no new-order draft.
+function renderEditActions() {
+  const saving = form.publishing;
+  return `
+    <button class="bd-btn primary omd-publish ${saving ? 'is-loading' : ''}" type="button"
+            data-action="publish" ${saving ? 'disabled aria-busy="true"' : ''}>
+      ${saving
+        ? '<span class="omd-spinner" aria-hidden="true"></span><span>Сохраняем…</span>'
+        : '<span>Сохранить изменения</span>'}
+    </button>
+    <button class="bd-btn ghost omd-draft" type="button" data-action="back" ${saving ? 'disabled' : ''}>
+      <span>Не изменять</span>
+    </button>
+  `;
+}
+
 function renderPublishActions() {
+  if (editing) return renderEditActions();
   const publishing = form.publishing;
   const cta = publishing
     ? `<span class="omd-spinner" aria-hidden="true"></span><span>Публикуем…</span>`
@@ -686,21 +847,6 @@ function renderMissingBody() {
       </p>
     </div>
 
-    <dl class="omd-diag" aria-label="Диагностика">
-      <div class="omd-diag__row">
-        <dt>Источник</dt>
-        <dd>${escapeHtml(STORAGE_LABEL)} · пусто</dd>
-      </div>
-      <div class="omd-diag__row">
-        <dt>Ключ</dt>
-        <dd><code>${escapeHtml(ROUTE_DRAFT_KEY)}</code></dd>
-      </div>
-      <div class="omd-diag__row">
-        <dt>Шаг назад</dt>
-        <dd><code>/route-picker</code></dd>
-      </div>
-    </dl>
-
     ${renderNotice()}
     ${renderDebugTrail()}
     <button class="bd-btn primary omd-publish" type="button" data-action="pick-route">
@@ -725,13 +871,57 @@ function renderMissingBody() {
   return card;
 }
 
+// ── Render: an order that cannot be edited (#1188) ────────────
+// A stale link, another user's order, or one that already has a driver or was canceled.
+function renderNotEditableBody(order) {
+  const card = document.createElement('div');
+  card.className = 'omd-card omd-card--missing';
+  const hint = !order
+    ? 'Заказ не найден на этом устройстве.'
+    : (order.status === 'CREATED'
+        ? 'Изменить можно только свой открытый заказ.'
+        : 'У заказа уже есть водитель или он отменён — менять его условия нельзя.');
+  card.innerHTML = `
+    <div class="omd-empty">
+      <h2 class="omd-empty__title" tabindex="-1">Заказ нельзя изменить</h2>
+      <p class="omd-empty__hint">${escapeHtml(hint)}</p>
+    </div>
+    ${order ? `<button class="bd-btn primary omd-publish" type="button" data-action="back">
+      <span>К заказу</span>
+    </button>` : ''}
+    <button class="bd-btn omd-secondary" type="button" data-action="close">
+      <span>В ленту</span>
+    </button>
+  `;
+  return card;
+}
+
 // ── Render: success state ─────────────────────────────────────
-function renderSuccessBody(order) {
+// The card's time line. An order restored from the store (#1181) is not always one this form
+// made: a composer order («Новая публикация») keeps its free-text time in scheduledLabel, and
+// scheduledAt may be that same text or missing. The label wins, as on /responses; a timestamp is
+// formatted only when it really is one (Codex P2 on #1197).
+function successTimeCopy(order) {
+  const label = typeof order.scheduledLabel === 'string' ? order.scheduledLabel.trim() : '';
+  if (label) return label;
+  if (order.scheduledMode !== 'later') return 'Сейчас · подача 4–8 мин';
+  const at = typeof order.scheduledAt === 'string' ? order.scheduledAt.trim() : '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(at)) return `${formatDate(at.slice(0, 10))} · ${at.slice(11, 16)}`;
+  return at || 'Время не указано';
+}
+
+// The card's price line: the numeric price, else the order's own label, else an honest «no price».
+function successPriceCopy(order) {
+  const price = Number(order.estimatedPrice);
+  if (Number.isFinite(price) && price > 0) return `${price} ₽`;
+  const label = typeof order.estimatedPriceLabel === 'string' ? order.estimatedPriceLabel.trim() : '';
+  return label || 'По договорённости';
+}
+
+function renderSuccessBody(order, { restored = false } = {}) {
   const card = document.createElement('div');
   card.className = 'omd-card omd-card--success';
-  const timeCopy = order.scheduledMode === 'now'
-    ? 'Сейчас · подача 4–8 мин'
-    : `${formatDate(order.scheduledAt.slice(0, 10))} · ${order.scheduledAt.slice(11, 16)}`;
+  const timeCopy = successTimeCopy(order);
   const shortId = shortRideNumber(order.id);
 
   card.innerHTML = `
@@ -748,7 +938,9 @@ function renderSuccessBody(order) {
       <h2 class="omd-success__title" tabindex="-1">Заказ опубликован</h2>
       <p class="omd-success__status">Ищем водителей</p>
       <p class="omd-success__hint">
-        Водители увидят маршрут и смогут откликнуться.
+        ${restored
+          ? 'Заказ по этому маршруту уже опубликован — повторно создавать его не нужно. Отклики водителей придут сюда же.'
+          : 'Водители увидят маршрут и смогут откликнуться.'}
       </p>
     </div>
 
@@ -763,7 +955,7 @@ function renderSuccessBody(order) {
       </div>
       <div class="omd-summary__row">
         <dt>Цена</dt>
-        <dd>${escapeHtml(String(order.estimatedPrice))} ₽</dd>
+        <dd>${escapeHtml(successPriceCopy(order))}</dd>
       </div>
       <div class="omd-summary__row">
         <dt>Статус</dt>
@@ -788,13 +980,36 @@ function renderSuccessBody(order) {
       </svg>
       <span>В ленту</span>
     </button>
+    ${restored ? `
+    <button class="bd-btn ghost omd-draft" type="button" data-action="new-order">
+      <span>Создать ещё один заказ</span>
+    </button>` : ''}
   `;
   return card;
 }
 
 // ── Build and event wiring ────────────────────────────────────
-function buildSection({ state, draft, order }) {
+function buildSection({ state, draft, order, restored = false, notEditable = undefined }) {
   const fragment = document.createDocumentFragment();
+  if (notEditable !== undefined) {
+    fragment.appendChild(renderTopbar('ЗАКАЗ НЕ ИЗМЕНЁН', 'missing', 'Изменить заказ'));
+    const scroll = document.createElement('div');
+    scroll.className = 'bd-scroll omd-scroll';
+    scroll.dataset.state = 'not-editable';
+    scroll.appendChild(renderNotEditableBody(notEditable));
+    fragment.appendChild(scroll);
+    return fragment;
+  }
+  if (editing) {
+    fragment.appendChild(renderTopbar(`ЗАКАЗ № ${shortRideNumber(editing.id)}`, 'draft', 'Изменить заказ'));
+    const scroll = document.createElement('div');
+    scroll.className = 'bd-scroll omd-scroll';
+    scroll.dataset.state = 'edit';
+    scroll.appendChild(renderMap(draft));
+    scroll.appendChild(renderValidBody(draft));
+    fragment.appendChild(scroll);
+    return fragment;
+  }
   // BD-ORDER-P-01 — pill copy uses natural Russian (no technical
   // request/draft/created/state wording leaking into the UI):
   //   state=success → ОПУБЛИКОВАН (green)
@@ -812,7 +1027,7 @@ function buildSection({ state, draft, order }) {
   scroll.appendChild(renderMap(draft));
 
   if (order) {
-    scroll.appendChild(renderSuccessBody(order));
+    scroll.appendChild(renderSuccessBody(order, { restored }));
   } else if (state === STATE.MISSING) {
     scroll.appendChild(renderMissingBody());
   } else {
@@ -823,6 +1038,20 @@ function buildSection({ state, draft, order }) {
 }
 
 let lastOrder = null;
+// #1181 — the route («from→to») for which the user explicitly chose «Создать ещё один заказ».
+// Only then does the form reopen while an own order for that route is still open; otherwise the
+// order already published is shown. Reset by a successful publish.
+let duplicateAllowedFor = null;
+
+function routeKey(draft) {
+  return draft ? `${draft.pickup.label}→${draft.dropoff.label}` : '';
+}
+
+// The user's own still-open order for the drafted route, unless a second one was asked for.
+function ownOpenOrderFor(draft) {
+  if (!draft || duplicateAllowedFor === routeKey(draft)) return null;
+  return findOwnOpenOrderForRoute({ pickupLabel: draft.pickup.label, dropoffLabel: draft.dropoff.label });
+}
 
 // BD-ACTIVE-07 — Capture the order author's identity at publish time so
 // the driver-side accept handoff renders this passenger (not the demo
@@ -843,7 +1072,7 @@ function buildPassengerSnapshotFromUser(u, commentText) {
   return {
     name,
     initials,
-    phoneMasked: maskPassengerPhone(u.phone, PHONE_FALLBACK),
+    phoneMasked: maskPassengerPhone(u.phone, ''),
     comment: commentText,
     authorId: LOCAL_USER_ID,
     isCurrentUser: true,
@@ -871,7 +1100,58 @@ async function publishOrder(draft) {
   return order;
 }
 
+// #1188 — the edit form's save: only the changed terms go to the record keeper; with none changed
+// the order is left alone. Success returns to the order's offers.
+function handleSaveEdit(root, draft) {
+  if (form.publishing) return;
+  const order = editing;
+  const errors = validate(draft);
+  form.errors = errors;
+  if (errors.length) {
+    publishFeedback(root, 'warn', errors.some((e) => e.key === 'price') ? 'Проверьте цену заказа.' : 'Проверьте поля заказа.', draft);
+    return;
+  }
+  const back = `/responses?orderId=${encodeURIComponent(order.id)}`;
+  const terms = orderEditTerms(order, {
+    mode: form.mode, date: form.date, time: form.time, price: currentPrice(draft), comment: form.comment,
+  });
+  if (!Object.keys(terms).length) {
+    go(back);
+    return;
+  }
+  publishFeedback(root, 'info', 'Сохраняем изменения…', draft, { publishing: true });
+  (async () => {
+    try {
+      await updateOwnOrderTerms(order.id, terms);
+    } catch (err) {
+      if (editing !== order || !document.body.contains(root)) return;
+      if (roleGateCode(err) === PASSENGER_ROLE_REQUIRED) {
+        publishFeedback(root, 'error', ROLE_GATE_TEXT.orderEdit, draft, { publishing: false, action: 'open-profile' });
+        return;
+      }
+      if (err && err.code === ORDER_NOT_EDITABLE) {
+        publishFeedback(root, 'error', 'Заказ уже нельзя изменить: водитель выбран или заказ отменён.', draft, { publishing: false });
+        return;
+      }
+      const status = Number(err && err.status);
+      publishFeedback(root, 'error', status >= 400 && status < 500 && status !== 408 && status !== 429
+        ? 'Сервер не принял изменения. Проверьте поля заказа.'
+        : 'Не удалось сохранить изменения. Попробуйте ещё раз.', draft, { publishing: false });
+      return;
+    }
+    // The passenger may have left during the request (Back, Close, the tab bar): a late answer
+    // must not take over the screen they went to.
+    if (editing !== order || !document.body.contains(root)) return;
+    form.publishing = false;
+    go(back);
+  })();
+}
+
 function handlePublish(root, draft) {
+  if (editing) {
+    handleSaveEdit(root, draft);
+    return;
+  }
   debugPublish('handlePublish:start', { hasDraft: Boolean(draft), publishing: form.publishing });
   pushDebugTrail('handlePublish', `draft=${draft ? '1' : '0'} publishing=${form.publishing ? '1' : '0'}`);
   // BD-MAP-08 — duplicate tap while a publish is already in flight.
@@ -897,6 +1177,14 @@ function handlePublish(root, draft) {
       : 'Проверьте поля заказа.', draft);
     return;
   }
+  // #1179 — publishing needs a registered profile, like the composer and the FAB. A guest or a
+  // first-run user may build the route and see the price; the gate is here, at the publish tap,
+  // and brings them back to this form afterwards (the route and the form are persisted).
+  if (!user.get().onboarded) {
+    setPendingAction(() => go('/order-map-draft'));
+    go('/onboarding');
+    return;
+  }
   publishFeedback(root, 'info', 'Публикуем заказ…', draft, { publishing: true });
 
   setTimeout(async () => {
@@ -919,6 +1207,7 @@ function handlePublish(root, draft) {
       return;
     }
     lastOrder = order;
+    duplicateAllowedFor = null;
     form.publishing = false;
     clearNotice();
     clearFormDraft();
@@ -959,12 +1248,24 @@ function handleAction(root, action, draft, state) {
     return;
   }
   if (action === 'back') {
-    go('/route-preview');
+    const orderId = editing ? editing.id : hashParam('orderId');
+    go(orderId ? `/responses?orderId=${encodeURIComponent(orderId)}` : '/route-preview');
     return;
   }
   if (action === 'close') {
     lastOrder = null;
     go('/feed');
+    return;
+  }
+  if (editing && (action === 'edit-route' || action === 'pick-route' || action === 'save-draft' || action === 'new-order')) {
+    return;
+  }
+  if (action === 'new-order') {
+    // An explicit second order for the same route: reopen the form for it.
+    if (!draft) return;
+    duplicateAllowedFor = routeKey(draft);
+    lastOrder = null;
+    rerender(root, { state: STATE.VALID, draft });
     return;
   }
   if (action === 'edit-route' || action === 'pick-route') {
@@ -1009,6 +1310,8 @@ function handleAction(root, action, draft, state) {
   }
   if (action === 'save-draft') {
     persistForm();
+    // #1185 — the tap used to give no feedback at all.
+    publishFeedback(root, 'info', 'Черновик сохранён на этом устройстве.', draft);
     return;
   }
   if (action === 'price-down') {
@@ -1086,9 +1389,45 @@ function handleModeClick(root, target, draft) {
 }
 
 export default function orderMapDraftScreen() {
-  const draft = readRouteDraft();
-  hydrateForm();
-  syncRouteFingerprint(draft);
+  // #1188 — `?orderId=` opens that order for editing instead of a new-order form.
+  const editId = hashParam('orderId');
+  editing = null;
+  let editDraft = null;
+  if (editId) {
+    const order = getOrderById(editId);
+    if (!editableOrder(order)) {
+      const root = document.createElement('section');
+      root.className = 'screen screen--order-map-draft';
+      root.dataset.state = 'not-editable';
+      root.appendChild(buildSection({ notEditable: order || null }));
+      root.addEventListener('click', (event) => {
+        const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-action]') : null;
+        if (!target) return;
+        if (target.dataset.action === 'back') go(order ? `/responses?orderId=${encodeURIComponent(order.id)}` : '/feed');
+        else if (target.dataset.action === 'close') go('/feed');
+      });
+      return root;
+    }
+    editing = order;
+    formHeldEdit = true;
+    Object.assign(form, editFormFromOrder(order));
+    editDraft = draftFromOrder(order);
+  }
+  if (!editing && formHeldEdit) {
+    formHeldEdit = false;
+    form.mode = 'now';
+    form.date = '';
+    form.time = '';
+    form.price = null;
+    form.comment = '';
+    formHydrated = false;
+  }
+  const draft = editDraft || readRouteDraft();
+  if (!editing) {
+    hydrateForm();
+    syncRouteFingerprint(draft);
+    applyRouteNote(draft);
+  }
   // Reset transient state on fresh entry.
   form.publishing = false;
   form.errors = [];
@@ -1102,11 +1441,15 @@ export default function orderMapDraftScreen() {
   let renderedDraft = draft;
 
   const state = draft ? STATE.VALID : STATE.MISSING;
+  // #1181 — an own order for this route is already open (a reload on the success card, Back
+  // from /responses, «new order» with the same route): show it, not a fresh publishable form.
+  const openOrder = editing ? null : ownOpenOrderFor(draft);
+  if (openOrder) lastOrder = openOrder;
 
   const root = document.createElement('section');
   root.className = 'screen screen--order-map-draft';
-  root.dataset.state = state;
-  root.replaceChildren(buildSection({ state, draft }));
+  root.dataset.state = openOrder ? 'success' : state;
+  root.replaceChildren(buildSection({ state, draft, order: openOrder || undefined, restored: Boolean(openOrder) }));
 
   // BD-MAP-08 — dedup guard so a single tap that fires both `pointerup`
   // and `click` does not create two orders. Stamped on the first publish
@@ -1129,7 +1472,7 @@ export default function orderMapDraftScreen() {
         ? target.closest('[data-action]')
         : null;
       const action = actionTarget ? actionTarget.dataset.action : null;
-      const liveDraft = readRouteDraft();
+      const liveDraft = editing ? null : readRouteDraft();
       const effectiveDraft = liveDraft || renderedDraft;
       if (effectiveDraft) renderedDraft = effectiveDraft;
       const effectiveState = effectiveDraft ? STATE.VALID : STATE.MISSING;
@@ -1182,7 +1525,7 @@ export default function orderMapDraftScreen() {
 
   root.addEventListener('click', (event) => {
     try {
-      const liveDraft = readRouteDraft();
+      const liveDraft = editing ? null : readRouteDraft();
       const effectiveDraft = liveDraft || renderedDraft;
       if (effectiveDraft) renderedDraft = effectiveDraft;
       const effectiveState = effectiveDraft ? STATE.VALID : STATE.MISSING;

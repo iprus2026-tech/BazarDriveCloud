@@ -67,7 +67,7 @@ Registered in `public/src/app.js`.
 | `/settings` | `settings.js` | Shared, UI-only settings shell opened from the profile gears; `?role=driver` only steers «Назад». |
 | `/ops/screens` | `ops_screens.js` | ScreenOps dev/docs tool, outside the ride flow: not in the tabbar, exempt from the welcome guard. |
 
-Unknown routes still fall back through the router to `/feed`. The one dynamic exception is `/order/<id>`: any `/order/<anything>` path without an exact registration resolves to the `/order` loader.
+Unknown routes still fall back through the router to the `/feed` loader, and the router still reports the rendered route as `/feed`. Since #1185 that loader answers a path it does not own with a **not-found state** («Страница не найдена», the typed address, «В ленту» → `/feed`) instead of rendering the feed under the wrong address; the bare root forms (an empty path, `/`) and `/feed` itself show the feed. The one dynamic exception is `/order/<id>`: any `/order/<anything>` path without an exact registration resolves to the `/order` loader.
 
 ### `/map` surface — Mapbox reality
 
@@ -280,6 +280,26 @@ abandonment uses the same cleanup ordering, retains pending action and enters
 Welcome. Ordinary step Back and verify-phone-only Back do not revoke.
 Revoke failures retain exact actor/handoff/caches/pending intent for Retry.
 Post-revoke local failures retain a repair lease without repeating revoke.
+
+New-tab continuity (backend ON): a fresh tab — on a phone, every app relaunch — has no
+per-tab ownership marker, so it used to treat every retained bearer as foreign and send the
+user back through OTP. Once `/auth/session` has confirmed a record, `auth_token.js` names its
+ownerVersion in `bazardrive.auth.confirmed.v1` (a pointer, written outside the broadcast
+token key). A fresh tab that finds the shared record so named takes it back as a candidate
+(`adoptConfirmedAuth()`, before the boot projection reset in `app.js`), and the bootstrap
+confirms it like any candidate: the same user with a verified phone binds it; `{ user: null }`
+(a session revoked by logout or Guest, both server-first) detaches the tab as before; a
+network failure leaves an untrusted candidate for Retry. Never-confirmed candidates (an
+abandoned login, a Guest detach of an unconfirmed handoff), a confirmation of an older login,
+and tabs that already decided (rejected, anonymous or holding their own marker) are never
+adopted. Pinned by `scripts/smoke-auth-new-tab-continuity.mjs`.
+
+Reload resume (#1177): a reload during full onboarding leaves a cleanup-only
+owner. After the role is chosen again, a resumable login (own bearer, stored
+phone, AUTHENTICATED session with a verified phone) is confirmed through the
+server role switch plus a session read instead of a second OTP, and the flow
+continues at the profile step. A role that is not granted opens the «Вход
+выполнен» card; any other failure falls back to phone -> code.
 Disposed/stale intents cannot project Guest, consume pending action or navigate;
 foreign/newer credentials (including same-user rotation) survive. Already-foreign
 Guest admission uses cache-only projection without wiping shared account state.
@@ -317,7 +337,7 @@ still needs a later server-side guarantee. Account switch (B2-C) remains deferre
 | `public/src/mapbox/map_shell.js` | Pure DOM map placeholder. No SDK, token or network. The only map surface on every screen except `/map`, where it is the pre-hydration paint and fallback for the live `DEFAULT` map. |
 | `public/src/mapbox/mapbox_config.js` | Mapbox on/off gate: token resolution (committed token honored only on the Pages origin, dev override), custom Marfino `MAPBOX_STYLE` and center. No Web Storage. |
 | `public/src/mapbox/mapbox_loader.js` | Lazy loader for the vendored mapbox-gl SDK; resolves `null` with no DOM, script or network work when dark. |
-| `public/src/screens/welcome.js` | First-run entry. Start routes straight to `/driver-map` or `/feed` (or runs a pending action) and never opens `/onboarding`; «Войти» opens `/onboarding`. |
+| `public/src/screens/welcome.js` | First-run entry. Start routes to `/driver-map` or `/feed` (or runs a pending action) and never calls `go('/onboarding')` itself. Backend OFF: the user lands there. Backend ON: the session admission guard (`sessionRouteAdmission()`) sends an anonymous user from those routes to `/onboarding`, which then opens on the phone step because the role was just chosen (`roleAlreadyChosen()`, #1185). «Войти» opens `/onboarding` on the role step. |
 | `public/src/screens/onboarding.js` | Role, phone/OTP mock, profile, vehicle, docs. |
 | `public/src/screens/profile.js` | Guest/passenger profile and driver dashboard (readiness, garage, payouts). |
 | `public/src/screens/feed.js` | Main feed hub and card CTA routing. |
@@ -336,7 +356,7 @@ still needs a later server-side guarantee. Account switch (B2-C) remains deferre
 | `public/src/screens/driver_handoff_snapshot.js` | Non-route helper. Driver-side confirmed-handoff snapshot store (TTL-bounded) plus overlay onto a ride object. No DOM/router. |
 | `public/src/screens/active_ride.js` | Driver active ride and role dispatch. |
 | `public/src/screens/active_ride_driver_sheets.js` | Non-route helper. Driver cancel / problem / safety sheets and the earnings overlay opener (BD-RIDE-D-SHEETS-01). UI-only: persistence stays in `active_ride.js` callbacks. |
-| `public/src/screens/active_ride_driver_noshow.js` | Non-route helper. Driver no-show sub-flow (BD-RIDE-D-NOSHOW-01) opened from `WAITING_PASSENGER`; its only write is the existing `NO_SHOW` transition through the screen's `onConfirmNoShow` callback. |
+| `public/src/screens/active_ride_driver_noshow.js` | Non-route helper. Driver no-show sub-flow (BD-RIDE-D-NOSHOW-01) opened from `WAITING_PASSENGER`; its only write is the existing `NO_SHOW` transition through the screen's `onConfirmNoShow` callback. Its compensation figures (and the paid-wait amount on the `WAITING_PASSENGER` sheet) are labelled an estimate that is not paid out yet (#1182): nothing carries them to the fare, the receipt, the history or the payouts. |
 | `public/src/screens/active_ride_passenger.js` | Passenger active ride renderer. |
 | `public/src/screens/active_ride_passenger_sheets.js` | Non-route helper. Passenger cancel and safety sheets, imported only by `active_ride_passenger.js`. UI-only: persistence stays in the screen's callbacks. |
 | `public/src/screens/trip_receipt.js` | Driver completed-ride receipt (`/receipt?tripId=`); reads and formats the persisted receipt, never recomputes it. |

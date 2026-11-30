@@ -18,6 +18,7 @@
 
 import { escapeHtml } from '../util.js';
 import { go } from '../router.js';
+import { loadDriverTrip, driverTripRoute } from '../driver_current_trip.js';
 import { user } from '../state.js';
 import { resolveRole } from '../smoke_role.js';
 import {
@@ -43,6 +44,7 @@ import {
   updateTripStatus,
   requestServerDriverReceipt,
   loadDriverTodayStats,
+  summarizeDriverToday,
   resolveMockDriverReceipt,
   getRideFromBackend,
   patchRideStatus,
@@ -59,6 +61,9 @@ import activeRidePassenger from './active_ride_passenger.js';
 import {
   saveRideHistoryEntry,
   buildDriverHistoryEntry,
+  loadRideHistory,
+  markDriverTripClosed,
+  isDriverTripClosed,
 } from '../ride_history.js';
 import {
   openDriverCancelSheet,
@@ -394,7 +399,7 @@ function renderPassenger() {
   });
 }
 
-function renderDriverEmpty() {
+function renderDriverEmpty({ isCurrent = () => true } = {}) {
   const root = document.createElement('section');
   root.className = 'screen screen--active-ride';
   root.innerHTML = `
@@ -406,6 +411,15 @@ function renderDriverEmpty() {
     </div>
   `;
   root.querySelector('#ar-empty-feed').addEventListener('click', () => go('/feed'));
+  // #1174 — on a backend "nothing on this device" is not "no ride": ask the server for this
+  // driver's unfinished ride (loadDriverTrip: ids-only discovery, then the gated ride read) and
+  // open it. Backend OFF resolves from the local store only, so the empty state stays as is.
+  if (isBackendEnabled()) {
+    void loadDriverTrip().then((value) => {
+      const route = driverTripRoute(value);
+      if (route && isCurrent() && root.isConnected) go(route);
+    }).catch(() => {});
+  }
   return root;
 }
 
@@ -485,7 +499,7 @@ export default function activeRide({ isCurrent = () => true } = {}) {
     const hasValidStatusQuery = statusQuery && DRIVER_SIMULATION_STATUSES.has(statusQuery);
     const hasExplicitTripId = Boolean(rawTripIdParam);
     const hasLatestHandedOffTripId = Boolean(latestHandedOffTripId);
-    if (!hasValidStatusQuery && !driverSnapshot && !hasExplicitTripId && !hasLatestHandedOffTripId) return renderDriverEmpty();
+    if (!hasValidStatusQuery && !driverSnapshot && !hasExplicitTripId && !hasLatestHandedOffTripId) return renderDriverEmpty({ isCurrent });
     const useSimOverrides = hasValidStatusQuery || Boolean(driverSnapshot);
     const overrides = useSimOverrides ? SIM_AUDIT_RIDE_OVERRIDES : {};
     // A confirmed handoff is a real seed even without a canonical record.
@@ -1110,10 +1124,16 @@ export default function activeRide({ isCurrent = () => true } = {}) {
     ? `<span class="active-ride__status-sep" aria-hidden="true">|</span><span class="active-ride__status-time">${escapeHtml(shiftDuration)}</span>`
     : '';
   const initialStats = driverStatsView();
+  // #1185 — on a real ride the pill follows the driver's own «На линии» toggle instead of always
+  // saying «На линии»; demo fixtures keep their label.
+  const realRide = backendRead || Boolean(ride && (ride.orderId || ride.acceptedSource));
+  const lineLabel = realRide && user.get().driverOnline !== true
+    ? 'Не на линии'
+    : (ride.driver?.onlineLabel || 'На линии');
   const top = document.createElement('div');
   top.className = 'active-ride__top';
   top.innerHTML = `
-    <div class="active-ride__status-row"><button type="button" class="bd-iconbtn active-ride__icon-btn" id="ar-gear" aria-label="Настройки смены">${arIcon('gear', 18)}</button><div class="active-ride__status-pill" role="status" aria-live="polite"><span class="active-ride__status-dot" aria-hidden="true"></span><span class="active-ride__status-text">${escapeHtml(ride.driver?.onlineLabel || 'На линии')}</span>${shiftPillSuffix}</div><button type="button" class="bd-iconbtn active-ride__icon-btn" id="ar-shield" aria-label="Безопасность">${arIcon('shield', 18)}</button></div>
+    <div class="active-ride__status-row"><button type="button" class="bd-iconbtn active-ride__icon-btn" id="ar-gear" aria-label="Настройки смены">${arIcon('gear', 18)}</button><div class="active-ride__status-pill" role="status" aria-live="polite"><span class="active-ride__status-dot" aria-hidden="true"></span><span class="active-ride__status-text">${escapeHtml(lineLabel)}</span>${shiftPillSuffix}</div><button type="button" class="bd-iconbtn active-ride__icon-btn" id="ar-shield" aria-label="Безопасность">${arIcon('shield', 18)}</button></div>
     <div class="active-ride__stats" role="group" aria-label="Статистика смены"><div class="active-ride__stat"><div class="active-ride__stat-value" data-driver-stat="today">${escapeHtml(initialStats.today)}</div><div class="active-ride__stat-label">сегодня</div></div><div class="active-ride__stat"><div class="active-ride__stat-value" data-driver-stat="trips">${escapeHtml(initialStats.trips)}</div><div class="active-ride__stat-label">поездок</div></div><div class="active-ride__stat"><div class="active-ride__stat-value">★ <span data-driver-stat="rating">${escapeHtml(initialStats.rating)}</span></div><div class="active-ride__stat-label">рейтинг</div></div></div>
     <div class="active-ride__map-banner" id="ar-map-banner" hidden><span class="active-ride__map-banner-dot" aria-hidden="true"></span><span class="active-ride__map-banner-text"></span></div>
   `;
@@ -1570,7 +1590,7 @@ export default function activeRide({ isCurrent = () => true } = {}) {
     const accrued = `${Math.round(paidSec / 60 * ratePerMin)} ₽`;
     const paidRate = waiting.paidRate || '8 ₽/мин';
     setMapBanner('Платное ожидание · пассажир не выходит');
-    sheet.innerHTML = `<div class="ns-alert warning"><span class="ns-alert-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><div class="ns-alert-body"><div class="ns-alert-title">Бесплатное ожидание закончилось</div><div class="ns-alert-sub">Идёт платное ожидание · начислено <span id="ar-paid-accrued">${escapeHtml(accrued)}</span></div></div></div><div class="active-ride__sheet-head"><div class="active-ride__sheet-head-main"><div class="active-ride__sheet-title">Пассажир не выходит</div><div class="active-ride__sheet-sub">Платное ожидание · ${escapeHtml(paidRate)}</div></div><div class="ns-timer tone-warning"><svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><circle cx="32" cy="32" r="26" fill="none" stroke="var(--bg-3)" stroke-width="5"/><circle cx="32" cy="32" r="26" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-dasharray="163.36" stroke-dashoffset="62.08" transform="rotate(-90 32 32)"/></svg><div class="ns-timer-center"><div class="ns-timer-val">${escapeHtml(paidElapsed)}</div></div><div class="ns-timer-lbl">платно</div></div></div>${passengerRowHtml(ride.passenger || {})}<div class="ns-hint"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg><span>Позвоните пассажиру перед тем, как отметить, что он не вышел.</span></div><div class="active-ride__actions active-ride__actions--stack"><button type="button" class="bd-btn primary active-ride__btn-primary" id="ar-start">Пассажир сел — начать поездку</button><div class="active-ride__secondary-actions"><button type="button" class="bd-btn ghost active-ride__btn-sec" id="ar-call-passenger">Позвонить пассажиру</button><button type="button" class="bd-btn ghost active-ride__btn-cancel" id="ar-no-show">Пассажир не вышел</button></div></div>`;
+    sheet.innerHTML = `<div class="ns-alert warning"><span class="ns-alert-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><div class="ns-alert-body"><div class="ns-alert-title">Бесплатное ожидание закончилось</div><div class="ns-alert-sub">Идёт платное ожидание · расчёт <span id="ar-paid-accrued">${escapeHtml(accrued)}</span> · пока не начисляется</div></div></div><div class="active-ride__sheet-head"><div class="active-ride__sheet-head-main"><div class="active-ride__sheet-title">Пассажир не выходит</div><div class="active-ride__sheet-sub">Платное ожидание · ${escapeHtml(paidRate)}</div></div><div class="ns-timer tone-warning"><svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><circle cx="32" cy="32" r="26" fill="none" stroke="var(--bg-3)" stroke-width="5"/><circle cx="32" cy="32" r="26" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-dasharray="163.36" stroke-dashoffset="62.08" transform="rotate(-90 32 32)"/></svg><div class="ns-timer-center"><div class="ns-timer-val">${escapeHtml(paidElapsed)}</div></div><div class="ns-timer-lbl">платно</div></div></div>${passengerRowHtml(ride.passenger || {})}<div class="ns-hint"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg><span>Позвоните пассажиру перед тем, как отметить, что он не вышел.</span></div><div class="active-ride__actions active-ride__actions--stack"><button type="button" class="bd-btn primary active-ride__btn-primary" id="ar-start">Пассажир сел — начать поездку</button><div class="active-ride__secondary-actions"><button type="button" class="bd-btn ghost active-ride__btn-sec" id="ar-call-passenger">Позвонить пассажиру</button><button type="button" class="bd-btn ghost active-ride__btn-cancel" id="ar-no-show">Пассажир не вышел</button></div></div>`;
     sheet.querySelector('#ar-start').addEventListener('click', () => { ride = persistDriverRideStatus(RIDE_STATUS.IN_PROGRESS); renderSheet(); });
     sheet.querySelector('#ar-call-passenger').addEventListener('click', () => showNotice('Звонок пассажиру пока заглушка'));
     sheet.querySelector('#ar-no-show').addEventListener('click', () => {
@@ -1701,6 +1721,13 @@ export default function activeRide({ isCurrent = () => true } = {}) {
   // rating or shift source yet, so the rating is «—» unless the ride carries one.
   function driverStatsView() {
     if (!backendRead) {
+      // #1185 — a real local ride (an accepted order, not a demo fixture) never shows the seed's
+      // demo «4 720 ₽ · 7 · 4,92»: «сегодня» and «поездок» are counted from this device's own ride
+      // history for the local day, and there is no rating source, so the rating is «—».
+      if (ride && (ride.orderId || ride.acceptedSource)) {
+        const local = summarizeDriverToday(loadRideHistory(), new Date());
+        return { today: formatRub(local.earnings), trips: String(local.trips), rating: '—' };
+      }
       return {
         today: String(ride.ride?.todayEarnings || '0 ₽'),
         trips: String(ride.ride?.tripsToday ?? 0),
@@ -1774,10 +1801,24 @@ export default function activeRide({ isCurrent = () => true } = {}) {
       entry.fare = receipt ? formatRub(receipt.fare) : null;
       saveRideHistoryEntry(entry);
     }
+    // #1185 — a real local ride: the overlay's shift stats and the header follow the local history,
+    // read after this trip was saved so it is counted.
+    if (!backendRead && (ride.orderId || ride.acceptedSource)) {
+      const view = driverStatsView();
+      payload.stats = [
+        { key: 'today', val: view.today, lbl: 'Сегодня' },
+        { key: 'trips', val: view.trips, lbl: 'Поездок' },
+        { key: 'rating', val: view.rating, lbl: 'Рейтинг' },
+      ];
+      applyDriverTodayStats();
+    }
     sheet.innerHTML = '';
     openDriverEarningsSheet(root, {
-      state: earningsState,
+      // #1185 — a trip the driver already closed reopens on the closed card, not on the summary
+      // with «Закрыть поездку» again. An explicit ?state= / ?payment= still wins.
+      state: earningsState || (isDriverTripClosed(ride.tripId) ? 'closed' : earningsState),
       payload,
+      onClosed: () => { markDriverTripClosed(ride.tripId); },
       onClose:   () => go('/driver-map'),
       onOrders:  () => go('/driver-map'),
       onFeed:    () => go('/feed'),

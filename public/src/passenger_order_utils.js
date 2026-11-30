@@ -56,21 +56,36 @@ export function enrichOrderPointWithCoords(point, fallbackLabel = '') {
     // Preserve provenance, capture time and accuracy through order/ride storage.
     // Rejected coordinates leave a text-only point, not nulls coerced to (0, 0).
     ...(coords || {}),
+    // #1160 — a catalog place keeps its id: the server shows it to others by the catalog name.
+    ...(isPlaceId(point?.placeId) ? { placeId: point.placeId } : {}),
   };
+}
+
+// BD-ORDERS-PUBLIC-PLACES-01 (#1160) — the id shape of a server catalog place (GET /api/v1/places),
+// the same pattern the server's point schema checks. Not the point's local `id`.
+const PLACE_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+export function isPlaceId(value) {
+  return typeof value === 'string' && PLACE_ID_RE.test(value);
 }
 
 // #1118 — the ride's short number, ONE rule for the order success card («ЗАКАЗ № 2a9008») and the
 // passenger's «Квитанция о поездке» («Поездка № 2a9008»): the order id (a ride's tripId is
 // `trip_<orderId>`, so the prefix is dropped), its last «-» segment, the last six characters of it.
+// #1185 — the same rule now labels the ride on every screen (ride screen, both receipts, trip
+// confirmation, payouts). An id that is already a human number — digits and dashes only, like the
+// demo «48-321» — is shown whole, so those screens keep «№ 48-321» instead of «№ 321».
 export function shortRideNumber(id) {
   const text = String(id ?? '').trim().replace(/^trip_/, '');
   if (!text) return '';
+  if (/^\d+(?:-\d+)+$/.test(text)) return text;
   return text.split('-').slice(-1)[0].slice(-6);
 }
 
+// A full number is 10 national digits, with or without the country digit in front: the local
+// profile stores «9001234567», a server login «+79001234567». Anything shorter is not a number.
 export function maskPassengerPhone(phone, fallback = '') {
   const digits = String(phone || '').replace(/\D+/g, '');
-  if (digits.length < 11) return fallback;
+  if (digits.length < 10) return fallback;
   const last4 = digits.slice(-4);
   return `+7 (${digits.slice(-10, -7)}) ··· ${last4.slice(0, 2)}-${last4.slice(2)}`;
 }

@@ -50,6 +50,9 @@ export function canManageOwnOrder(order, _user) {
 export function canAcceptOrder(order, u) {
   if (!order || !isDriverMode(u)) return false;
   if (!isDriverLineReady(u)) return false;
+  // #1185 — a ready driver who has not gone «На линию» does not take orders: the toggle used to
+  // change nothing. Like a not-ready driver they still see «Откликнуться» (the offer path).
+  if (u.driverOnline !== true) return false;
   if (canManageOwnOrder(order, u)) return false;
   // Backend matching starts with an offer through /respond. Direct acceptance
   // below only operates on locally stored canonical orders.
@@ -60,10 +63,16 @@ export function canAcceptOrder(order, u) {
   }
 
   if (order.type === 'trip') {
-    return order.passenger === true;
+    // A plain passenger post without a price cannot be accepted at once: the ride would
+    // have no fare, no receipt and no earnings. The driver names a price through /respond.
+    return order.passenger === true && hasPostPrice(order);
   }
 
   return order.type === 'ride_order' || order.type === 'passenger_request';
+}
+
+function hasPostPrice(post) {
+  return /\d/.test(typeof post?.price === 'string' || typeof post?.price === 'number' ? String(post.price) : '');
 }
 
 export function buildRideFromPost(post) {

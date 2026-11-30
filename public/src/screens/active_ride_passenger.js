@@ -47,6 +47,7 @@ import {
   removeRideHistoryEntry,
 } from '../ride_history.js';
 import { DEFAULT_FREE_WAIT_LIMIT, DEFAULT_PAID_RATE_LABEL } from '../ride_waiting_policy.js';
+import { shortRideNumber } from '../passenger_order_utils.js';
 
 const CHEVRON_UP_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="18" height="18">
   <polyline points="6 15 12 9 18 15"/>
@@ -507,7 +508,10 @@ function formatTripNumber(tripId) {
   if (typeof tripId !== 'string' || !tripId) return TRIP_NUMBER_FALLBACK;
   // Demo trip id is human-unfriendly — keep the design's №48-321 in that case.
   if (tripId === DEMO_ACTIVE_RIDE_ID) return TRIP_NUMBER_FALLBACK;
-  return `№${tripId}`;
+  // #1185 — the ride's ONE short number (shortRideNumber, #1118): the same «№ 2a9008» the order
+  // card and the receipt show, instead of the raw «№trip_order-…» id.
+  const short = shortRideNumber(tripId);
+  return short ? `№ ${short}` : TRIP_NUMBER_FALLBACK;
 }
 
 // #1113 — the ride's car from the server (`vehicle { model, color, plate }`, the full plate after
@@ -540,7 +544,11 @@ function carLine(ride) {
   // pins on to prove the banned demo string can only ever surface as a
   // fallback, never a primary value.
   const model = authoritative ? (v.model || null) : (v.model || 'Toyota Camry');
-  if (model) parts.push(model);
+  // #1184 — a real LOCAL ride (the user's own order) is not a demo fixture either: a missing model
+  // or plate is omitted, never the demo car. Only explicit fixture/sim rides keep the fallbacks.
+  // (The provenance test is spelled out here — carLine stays self-contained, like serverVehicle.)
+  const realLocal = !authoritative && Boolean(ride && (ride.orderId || ride.acceptedSource));
+  if (model && !(realLocal && !v.model)) parts.push(model);
   // BD-LIFE-07 — Drop the 'серый' demo fallback. BD-LIFE-06 writes either
   // the real vehicle color or the neutral 'цвет не указан' onto real
   // accepted rides, so the `|| 'серый'` chain only ever fired on
@@ -549,7 +557,7 @@ function carLine(ride) {
   // missing rather than padding it with demo data.
   if (v.color) parts.push(v.color);
   const plate = v.plate || (authoritative ? null : 'А 124 ВВ 77');
-  if (plate) parts.push(plate);
+  if (plate && !(realLocal && !v.plate)) parts.push(plate);
   return parts.join(' · ');
 }
 
@@ -562,6 +570,17 @@ function paymentInfo(ride) {
   // ride.order.offerPrice independently of ride.payment, since that field
   // IS a real, reprojected server value.
   if (ride && ride.authoritative) {
+    return {
+      last4: pay.last4 || null,
+      method: pay.method || null,
+      note: pay.note || null,
+      amount: pay.amount || (ride.order && ride.order.offerPrice) || null,
+    };
+  }
+  // #1184 — a real local ride (an order of the user's own, accepted on this device) is not a demo
+  // fixture either: no card was ever entered, so it gets the same neutral nulls and the card is
+  // hidden. Only an explicit fixture/sim ride keeps the demo card below.
+  if (hasRealRouteContext(ride)) {
     return {
       last4: pay.last4 || null,
       method: pay.method || null,
@@ -891,7 +910,10 @@ function chatLabelFor(ride) {
   // shows zero unread — never the fabricated demo "2 unread" badge. A
   // genuinely local/demo ride keeps the exact prior fallback.
   const authoritative = !!(ride && ride.authoritative);
-  const unreadCount = hasRawUnread ? Number(rawUnread) : (authoritative ? 0 : 2);
+  // #1184 — nor does a real local ride (the user's own order) get the demo "2 unread" over an
+  // empty chat; only an explicit fixture/sim ride keeps it.
+  const demoUnread = hasRealRouteContext(ride) ? 0 : 2;
+  const unreadCount = hasRawUnread ? Number(rawUnread) : (authoritative ? 0 : 2) && demoUnread;
   const label = unreadCount > 0
     ? `Написать водителю · ${unreadCount} непрочитанных`
     : 'Написать водителю';
@@ -1020,6 +1042,8 @@ function paymentBlockHtml(ride, options = {}) {
   // "•• null · null" fragment. amount alone (a real, reprojected fare) is
   // not enough to show a payment-METHOD card.
   if (ride && ride.authoritative && pay.last4 == null && pay.method == null) return '';
+  // #1184 — the same for a real local ride (see paymentInfo).
+  if (hasRealRouteContext(ride) && pay.last4 == null && pay.method == null) return '';
   return `
     <div class="active-ride-passenger__payment" role="group" aria-label="Способ оплаты">
       <div class="active-ride-passenger__payment-icon" aria-hidden="true">${CARD_SVG}</div>
@@ -1367,6 +1391,11 @@ function renderPassengerRideComplete(ride, deps) {
   // positional `||` fallbacks — inside the non-authoritative branch on
   // purpose, per the same seed-smoke pin as topDriverCardHtml.
   const authoritative = !!(ride && ride.authoritative);
+  // #1184 — who pays how. The app processes no payment, so every REAL ride (server-confirmed, or a
+  // local ride that came from the user's own order) gets the direct-pay card: the fare and «Оплата
+  // напрямую водителю». The auto-charge simulation («Авто-оплата → Списание → Оплачено») is left
+  // to explicit demo fixtures only.
+  const directPay = authoritative || hasRealRouteContext(ride);
   const routePointsHtml = passengerRoutePointsHtml(ride);
   const driverName = authoritative
     ? ((ride.driver && ride.driver.name) || '—')
@@ -1393,7 +1422,7 @@ function renderPassengerRideComplete(ride, deps) {
         ${CHEVRON_UP_SVG}
       </button>
       <div class="active-ride-passenger__trip-pill" role="status" aria-live="polite">
-        <span class="active-ride-passenger__trip-label">Поездка ${escapeHtml(formatTripNumber(ride.tripId))}</span>
+        <span class="active-ride-passenger__trip-label" data-trip-id="${escapeHtml(String(ride.tripId || ''))}">Поездка ${escapeHtml(formatTripNumber(ride.tripId))}</span>
       </div>
       <button type="button" class="bd-iconbtn active-ride__icon-btn active-ride-passenger__shield" id="arp-shield" aria-label="Безопасность">
         ${SHIELD_SVG}
@@ -1443,7 +1472,7 @@ function renderPassengerRideComplete(ride, deps) {
       </div>
       <div class="passenger-complete__hero-title" data-default-only>Поездка завершена</div>
       <div class="passenger-complete__hero-title" data-submitted-only>Спасибо за отзыв</div>
-      ${authoritative ? `
+      ${directPay ? `
       <div class="passenger-complete__hero-sub" data-default-only>Спасибо за поездку.</div>` : `
       <div class="passenger-complete__hero-sub" data-default-only data-pay-show="auto">
         Спасибо за поездку. Оплата спишется автоматически.
@@ -1455,11 +1484,11 @@ function renderPassengerRideComplete(ride, deps) {
         Спасибо за поездку. Оплата успешно прошла.
       </div>`}
       <div class="passenger-complete__hero-sub" data-submitted-only>
-        Ваша оценка отправлена водителю. Хорошей дороги!
+        Оценка сохранена на этом устройстве. Хорошей дороги!
       </div>
     </div>
 
-    ${authoritative ? `
+    ${directPay ? `
     <div class="passenger-complete__card passenger-complete__pay passenger-complete__pay--direct">
       <div class="passenger-complete__pay-head">
         <div class="passenger-complete__pay-label">Стоимость поездки</div>
@@ -1791,14 +1820,15 @@ function renderPassengerRideComplete(ride, deps) {
       );
     }
   }
-  submitBtn.addEventListener('click', () => {
-    if (currentRating === 0) return;
-    syncSubmittedStars(currentRating);
+  // Paints the thank-you state for a rating of `value`. Shared by the submit tap and by the
+  // restore below, so a reload of a rated trip does not ask for the rating again.
+  function showSubmitted(value) {
+    syncSubmittedStars(value);
     content.dataset.submitted = 'true';
     // Submitting the rating implies the auto-charge has completed
     // by the time we render the thank-you screen — the backend-OFF demo only.
-    // #1115: a server-confirmed ride has no in-app payment, so nothing claims a charge.
-    if (!authoritative) content.dataset.payment = 'paid';
+    // #1115 / #1184: a real ride has no in-app payment, so nothing claims a charge.
+    if (!directPay) content.dataset.payment = 'paid';
     submitBtn.disabled = true;
     // Disable underlying editable controls so a hidden tab/keyboard
     // user can't keep editing fields that the UI no longer shows.
@@ -1806,6 +1836,10 @@ function renderPassengerRideComplete(ride, deps) {
     tagButtons.forEach((b) => { b.disabled = true; });
     if (commentInput) commentInput.disabled = true;
     if (commentBtn) commentBtn.disabled = true;
+  }
+  submitBtn.addEventListener('click', () => {
+    if (currentRating === 0) return;
+    showSubmitted(currentRating);
     // Merge rating, tags and comment into the persisted history entry
     // alongside the baseline that was saved when the screen rendered.
     persistHistory({ withRating: true });
@@ -1891,6 +1925,15 @@ function renderPassengerRideComplete(ride, deps) {
     return Boolean(saved);
   }
   persistHistory();
+
+  // A rating given in an earlier visit lives in the history entry (kept by the baseline
+  // save above). Reopen the trip in the thank-you state instead of the blank rating form,
+  // which let the passenger rate the same trip again and overwrite the first rating.
+  const ratedEntry = loadRideHistory().find(
+    (e) => e && e.role === 'passenger' && e.tripId === ride.tripId,
+  );
+  const storedRating = ratedEntry && Number.isInteger(ratedEntry.rating) ? ratedEntry.rating : 0;
+  if (storedRating >= 1 && storedRating <= 5) showSubmitted(storedRating);
 
   const toHistoryBtn = content.querySelector('#arp-to-history');
   if (toHistoryBtn) {
@@ -2041,7 +2084,7 @@ function renderPassengerCanceledFallback(ride, variant = 'canceled') {
       <button type="button" class="passenger-cancel-fallback__top-back" id="arp-canceled-top-back" aria-label="Вернуться на главную">
         ${CHEVRON_UP_SVG}
       </button>
-      <div class="passenger-cancel-fallback__trip">Поездка ${escapeHtml(tripLabel)}</div>
+      <div class="passenger-cancel-fallback__trip" data-trip-id="${escapeHtml(String((ride && ride.tripId) || ''))}">Поездка ${escapeHtml(tripLabel)}</div>
       <div class="passenger-cancel-fallback__badge" aria-label="${escapeHtml(badgeLabel)}">${escapeHtml(badgeText)}</div>
     </div>
 
@@ -2205,7 +2248,7 @@ export default function activeRidePassenger(options = {}) {
         ${CHEVRON_UP_SVG}
       </button>
       <div class="active-ride-passenger__trip-pill" role="status" aria-live="polite">
-        <span class="active-ride-passenger__trip-label">Поездка ${escapeHtml(formatTripNumber(ride.tripId))}</span>
+        <span class="active-ride-passenger__trip-label" data-trip-id="${escapeHtml(String(ride.tripId || ''))}">Поездка ${escapeHtml(formatTripNumber(ride.tripId))}</span>
       </div>
       <button type="button" class="bd-iconbtn active-ride__icon-btn active-ride-passenger__shield" id="arp-shield" aria-label="Безопасность">
         ${SHIELD_SVG}

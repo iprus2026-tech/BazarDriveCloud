@@ -10,7 +10,6 @@ import { createMapShell } from '../mapbox/map_shell.js';
 import { routeEstimateFor } from './route_picker.js';
 
 const ROUTE_DRAFT_KEY = 'bazardrive.route_draft.v1';
-const STORAGE_LABEL = 'localStorage';
 
 const STATE = {
   VALID: 'valid',
@@ -253,21 +252,6 @@ function renderMissingCard() {
       </p>
     </div>
 
-    <dl class="rpv-diag" aria-label="Диагностика">
-      <div class="rpv-diag__row">
-        <dt>Источник</dt>
-        <dd>${escapeHtml(STORAGE_LABEL)} · пусто</dd>
-      </div>
-      <div class="rpv-diag__row">
-        <dt>Ключ</dt>
-        <dd><code>${escapeHtml(ROUTE_DRAFT_KEY)}</code></dd>
-      </div>
-      <div class="rpv-diag__row">
-        <dt>Шаг назад</dt>
-        <dd><code>/route-picker</code></dd>
-      </div>
-    </dl>
-
     <button class="bd-btn primary rpv-cta" type="button" data-action="pick-route">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -330,31 +314,6 @@ function renderMalformedCard(missing) {
       </svg>
       <span>Выбрать маршрут</span>
     </button>
-    <button class="bd-btn rpv-secondary" type="button" data-action="toggle-details"
-            aria-expanded="false" aria-controls="rpv-details">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="9"/>
-        <line x1="12" y1="11" x2="12" y2="16"/>
-        <line x1="12" y1="8" x2="12.01" y2="8"/>
-      </svg>
-      <span>Подробнее</span>
-    </button>
-
-    <dl class="rpv-diag rpv-details" id="rpv-details" aria-label="Диагностика черновика" hidden>
-      <div class="rpv-diag__row">
-        <dt>Источник</dt>
-        <dd>${escapeHtml(STORAGE_LABEL)}</dd>
-      </div>
-      <div class="rpv-diag__row">
-        <dt>Ключ</dt>
-        <dd><code>${escapeHtml(ROUTE_DRAFT_KEY)}</code></dd>
-      </div>
-      <div class="rpv-diag__row">
-        <dt>Шаг назад</dt>
-        <dd><code>/route-picker</code></dd>
-      </div>
-    </dl>
   `;
   return card;
 }
@@ -377,29 +336,65 @@ function buildBody() {
   scroll.appendChild(renderCard(result));
   fragment.appendChild(scroll);
 
+  const toast = document.createElement('div');
+  toast.className = 'feed-toast';
+  toast.id = 'rpv-toast';
+  toast.setAttribute('role', 'status');
+  toast.setAttribute('aria-live', 'polite');
+  toast.hidden = true;
+  fragment.appendChild(toast);
+
   return { fragment, state: result.state };
 }
 
-function shareRoute() {
-  // Fail-soft: use the native Web Share API when present, otherwise no-op.
-  // No backend, no network — a missing/declined share never throws.
-  try {
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      const url = typeof location !== 'undefined' ? location.href : undefined;
-      navigator.share({ title: 'Предпросмотр маршрута', url }).catch(() => {});
-    }
-  } catch {
-    /* ignore — share is best-effort */
+// #1185 — what «Поделиться маршрутом» hands over. The route lives only in this device's draft, so
+// a link to this screen would open empty for anyone else: the share is the route as text.
+export function routeShareText(draft) {
+  if (!draft || !draft.pickup || !draft.dropoff) return '';
+  const parts = [`Маршрут: ${draft.pickup.label.trim()} → ${draft.dropoff.label.trim()}`];
+  if (hasEstimate(draft)) {
+    if (isFiniteNumber(draft.distanceKm)) parts.push(`${formatDistance(draft.distanceKm)} км`);
+    if (isFiniteNumber(draft.durationMin)) parts.push(`${Math.round(draft.durationMin)} мин`);
+    parts.push(`от ${Math.round(draft.estimatePriceFrom)} ₽`);
   }
+  return parts.join(' · ');
 }
 
-function toggleDetails(target) {
-  const card = target.closest('.rpv-card');
-  const details = card?.querySelector('.rpv-details');
-  if (!details) return;
-  const willShow = details.hidden;
-  details.hidden = !willShow;
-  target.setAttribute('aria-expanded', String(willShow));
+let toastTimer = null;
+function showToast(root, message) {
+  const el = root && root.querySelector('#rpv-toast');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+}
+
+// The system share sheet when the browser has one, else the clipboard; the toast says which
+// happened (the same pattern as the feed's «Поделиться»). Never silent.
+async function shareRoute(root) {
+  const { state, draft } = readDraft();
+  if (state !== STATE.VALID) {
+    showToast(root, 'Сначала выберите маршрут');
+    return;
+  }
+  const text = routeShareText(draft);
+  try {
+    if (typeof navigator.share === 'function') {
+      await navigator.share({ title: 'Маршрут', text });
+      return;
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      showToast(root, 'Маршрут скопирован');
+      return;
+    }
+    showToast(root, 'Не удалось поделиться: этот браузер не умеет копировать');
+  } catch (err) {
+    // A dismissed share sheet is the user's choice, not a failure.
+    if (err && err.name === 'AbortError') return;
+    showToast(root, 'Не удалось поделиться. Попробуйте ещё раз');
+  }
 }
 
 function handleAction(action, target) {
@@ -420,11 +415,7 @@ function handleAction(action, target) {
     return;
   }
   if (action === 'share-route') {
-    shareRoute();
-    return;
-  }
-  if (action === 'toggle-details') {
-    toggleDetails(target);
+    void shareRoute(target.closest('.screen--route-preview'));
     return;
   }
 }

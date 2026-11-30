@@ -11,6 +11,7 @@ import { loadRideHistory } from './ride_history.js';
 // api_client imports only api_config.)
 import { isBackendEnabled } from './api_config.js';
 import { apiFetch, ApiError } from './api_client.js';
+import { reconcileResponsesAfterOrderEdit } from './response_store.js';
 
 // ── Ownership marker for locally created posts ────────────────
 // Used by BD-PROFILE-MY-POSTS-01 to identify "Мои публикации".
@@ -82,9 +83,11 @@ export const FEED_POSTS_V2 = [
     role: null,
     time: '26 ч',
     title: 'Camry 70 — зимняя резина Bridgestone 215/55 R17',
-    body: 'Использовалась один сезон. Износ 5%. Самовывоз с СТО на Сейфуллина.',
-    price: '45 000 ₸',
-    tags: ['запчасти', 'астана'],
+    // #1185 — the demo feed is one city and one currency (Москва, ₽): this listing used to be
+    // priced in ₸ with an Astana pickup, next to ruble fares.
+    body: 'Использовалась один сезон. Износ 5%. Самовывоз с СТО на Варшавском шоссе.',
+    price: '28 000 ₽',
+    tags: ['запчасти', 'москва'],
     likes: 5,
     comments: 2,
   },
@@ -223,6 +226,17 @@ export async function listMyPosts() {
   return listMyPostsSync();
 }
 
+// #1185 — «Мои публикации»: a «Попутчик» request is published as a ride order, not a feed post,
+// so the own open orders join the list through the same projection the feed shows.
+export function listMyPublicationsSync() {
+  const ownOrders = listRideOrdersAsFeedPosts().filter((p) => p.createdByCurrentUser === true);
+  const byId = new Map();
+  for (const p of [...listMyPostsSync(), ...ownOrders]) {
+    if (p && p.id && !byId.has(p.id)) byId.set(p.id, p);
+  }
+  return [...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
 // ── Inbox foundation (BD-RIDE-INBOX-01 + BD-RIDE-INBOX-02) ─────
 // Lightweight, in-memory mock for the "Входящие" hub.
 //   kind:    'response' | 'message' | 'ride'
@@ -356,9 +370,47 @@ export const INBOX_STATUS_TONE = {
   CANCELED:        'danger',
 };
 
+// #1185 — which inbox items the user has opened. The items themselves are still the demo seed
+// (real data is #1190); only the ids of opened ones are stored, so «непрочитанных» goes down when
+// an item is opened and stays down after a reload. User-scoped: cleared at the auth boundary.
+const INBOX_READ_KEY = 'bazardrive.inbox_read.v1';
+const INBOX_READ_MAX = 200;
+
+function readInboxReadIds() {
+  try {
+    const raw = localStorage.getItem(INBOX_READ_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function markInboxItemRead(id) {
+  if (typeof id !== 'string' || !id) return false;
+  const ids = readInboxReadIds();
+  if (ids.includes(id)) return true;
+  ids.push(id);
+  try {
+    localStorage.setItem(INBOX_READ_KEY, JSON.stringify(ids.slice(-INBOX_READ_MAX)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearInboxReadStore() {
+  try { localStorage.removeItem(INBOX_READ_KEY); } catch {}
+}
+
 export async function listInboxItems() {
   // Return a defensive copy so screens cannot mutate the seed.
-  return INBOX_ITEMS_V1.map((item) => ({ ...item }));
+  const read = new Set(readInboxReadIds());
+  return INBOX_ITEMS_V1.map((item) => {
+    const copy = { ...item };
+    if (read.has(copy.id)) copy.unread = false;
+    return copy;
+  });
 }
 
 // ── Legacy posts (classic announcements board) ─────────────────
@@ -588,6 +640,23 @@ export async function createRideOrder(input = {}) {
   return order;
 }
 
+// #1181 — the current user's own order that is still open for this exact route, newest first,
+// or null. Used by the order form so a reload, Back or «new order» on the same route shows the
+// order already published instead of a fresh form that silently creates a second one. Reads the
+// local order store, which also mirrors the user's own server orders (see createRideOrder).
+// Own = the passenger snapshot says so; demo fixtures and driver-surface test orders never match.
+export function findOwnOpenOrderForRoute({ pickupLabel, dropoffLabel } = {}) {
+  const from = typeof pickupLabel === 'string' ? pickupLabel.trim() : '';
+  const to = typeof dropoffLabel === 'string' ? dropoffLabel.trim() : '';
+  if (!from || !to) return null;
+  const label = (point) => (point && typeof point.label === 'string' ? point.label.trim() : '');
+  const found = loadRideOrdersRaw().find((o) => o && typeof o.id === 'string' && o.id
+    && o.status === 'CREATED' && !o.demo && o.createdByRole !== 'driver'
+    && o.passenger?.isCurrentUser === true
+    && label(o.pickup) === from && label(o.dropoff) === to);
+  return found ? { ...found } : null;
+}
+
 export async function listNearbyOrders({ signal } = {}) {
   // #784 CUT-3: on a live backend, the nearby/feed read is the server's CREATED orders.
   if (isBackendEnabled()) {
@@ -679,6 +748,24 @@ export async function getRideFromBackend(tripId, { signal } = {}) {
   return null;
 }
 
+// #1174 — DISCOVER the caller's own unfinished rides: [{ tripId, status, role }], newest first
+// (GET /ride-state/active). Ids only — the ride itself still comes from getRideFromBackend. Used
+// when this device holds no record of the ride (the driver left the offer overlay, reloaded, or
+// signed in on another device). Backend OFF: [] — every local ride is already in the local store.
+// `role` ('driver' | 'passenger') is filtered on the server BEFORE its limit of 5, so the side
+// asked for is never hidden behind newer rides of the other side.
+export async function listMyOpenRidesFromBackend({ signal, role } = {}) {
+  if (isBackendEnabled()) {
+    const query = role === 'driver' || role === 'passenger' ? `?role=${role}` : '';
+    const r = await apiFetch(`/ride-state/active${query}`, { signal });
+    if (!r || !Array.isArray(r.items)) {
+      throw new ApiError({ status: 0, code: 'BAD_RESPONSE', retryable: true, message: 'malformed /ride-state/active response' });
+    }
+    return r.items.filter((item) => item && typeof item.tripId === 'string' && item.tripId);
+  }
+  return [];
+}
+
 // #784 driver handoff — after the driver offers (POST /matching/offers) the ride's tripId is the
 // deterministic trip_<orderId>. Poll GET /ride-state/rides/:tripId (participant-gated): 404 = the
 // passenger has not selected yet (PENDING), 200 = this driver IS the ride participant (SELECTED/WON),
@@ -741,6 +828,100 @@ export async function cancelOrderOnBackend(orderId, { signal } = {}) {
     return r.order;
   }
   return null;
+}
+
+// #1188 — the same withdrawal with the backend OFF, where the local order store is the only
+// record. Own = the passenger snapshot says so (the rule of findOwnOpenOrderForRoute): a demo
+// fixture, a driver-surface test order and someone else's order are never the caller's to cancel.
+export function isOwnLocalOrder(order) {
+  return !!order && typeof order.id === 'string' && !!order.id && !order.demo
+    && order.createdByRole !== 'driver' && order.passenger?.isCurrentUser === true;
+}
+
+// CREATED -> CANCELED on the local copy. Returns the canceled order, or null when there is nothing
+// to cancel here: the backend is ON (cancelOrderOnBackend owns it), the order is not the caller's,
+// or it is no longer open (a driver was selected, or it is already canceled).
+export function cancelOwnLocalOrder(orderId) {
+  if (isBackendEnabled()) return null;
+  const order = loadRideOrdersRaw().find((o) => o && o.id === orderId);
+  if (!isOwnLocalOrder(order) || order.status !== 'CREATED') return null;
+  return updateTripStatus(orderId, 'CANCELED');
+}
+
+// #1188 — the owner edits an open order in place: the price, the time or the comment (the route is
+// a new order). `terms` carries only what changed; labels are left to the record keeper, which
+// makes a price label for a new price and drops a time label the new time no longer matches.
+// Backend ON: PATCH /orders/:id (the server rejects the open offers on a new price and marks them
+// «made for the previous terms» on a new time or comment; 409 ORDER_NOT_EDITABLE once a driver is
+// chosen or the order is canceled; 403 PASSENGER_ROLE_REQUIRED in driver mode) and the server copy
+// replaces the transitional local one. Backend OFF: the local store is the record, under the rule of
+// cancelOwnLocalOrder (own, still CREATED); anything else is the same ORDER_NOT_EDITABLE refusal.
+export const ORDER_NOT_EDITABLE = 'ORDER_NOT_EDITABLE';
+const EDITABLE_ORDER_TERMS = ['estimatedPrice', 'scheduledMode', 'scheduledAt', 'comment'];
+
+function editableOrderTerms(terms) {
+  const out = {};
+  if (!terms || typeof terms !== 'object') return out;
+  for (const key of EDITABLE_ORDER_TERMS) {
+    if (terms[key] !== undefined) out[key] = terms[key];
+  }
+  return out;
+}
+
+// The local copy after an edit, by the server's rules (server/src/domain/order-terms-change.js).
+function applyOrderTerms(order, terms, now = new Date().toISOString()) {
+  const next = { ...order };
+  const price = terms.estimatedPrice !== undefined ? Number(terms.estimatedPrice) || 0 : undefined;
+  const priceChanged = price !== undefined && price !== (Number(order.estimatedPrice) || 0);
+  if (priceChanged) {
+    next.estimatedPrice = price;
+    next.estimatedPriceLabel = price > 0 ? `${price.toLocaleString('ru-RU')} ₽` : '';
+  }
+  const timeChanged = (terms.scheduledMode !== undefined && terms.scheduledMode !== order.scheduledMode)
+    || (terms.scheduledAt !== undefined && terms.scheduledAt !== order.scheduledAt);
+  if (timeChanged) {
+    if (terms.scheduledMode !== undefined) next.scheduledMode = terms.scheduledMode;
+    if (terms.scheduledAt !== undefined) next.scheduledAt = terms.scheduledAt;
+    next.scheduledLabel = '';
+  }
+  let commentChanged = false;
+  if (terms.comment !== undefined) {
+    const before = (typeof order.comment === 'string' && order.comment.trim())
+      || (typeof order.passenger?.comment === 'string' ? order.passenger.comment.trim() : '');
+    commentChanged = before !== terms.comment.trim();
+    next.comment = terms.comment;
+    if (order.passenger && typeof order.passenger === 'object') next.passenger = { ...order.passenger, comment: terms.comment };
+  }
+  if (priceChanged || timeChanged || commentChanged) next.termsChangedAt = now;
+  if (priceChanged) next.priceChangedAt = now;
+  return { next, priceChanged, termsChanged: priceChanged || timeChanged || commentChanged, at: now };
+}
+
+export async function updateOwnOrderTerms(orderId, terms, { signal } = {}) {
+  const body = editableOrderTerms(terms);
+  const list = loadRideOrdersRaw();
+  const local = list.find((o) => o && o.id === orderId) || null;
+  if (isBackendEnabled()) {
+    if (!Object.keys(body).length) return local ? { ...local } : null;
+    const r = await apiFetch(`/orders/${encodeURIComponent(orderId)}`, { method: 'PATCH', body, signal });
+    if (!r || typeof r.order !== 'object' || !r.order || r.order.id !== orderId) {
+      throw new ApiError({ status: 0, code: 'BAD_RESPONSE', retryable: true, message: 'malformed order edit response' });
+    }
+    const merged = local ? { ...local, ...r.order } : r.order;
+    persistRideOrders(local
+      ? loadRideOrdersRaw().map((o) => (o && o.id === orderId ? merged : o))
+      : [merged, ...loadRideOrdersRaw()]);
+    return merged;
+  }
+  if (!isOwnLocalOrder(local) || local.status !== 'CREATED') {
+    throw Object.assign(new Error('order is not editable'), { code: ORDER_NOT_EDITABLE });
+  }
+  if (!Object.keys(body).length) return { ...local };
+  const { next, priceChanged, termsChanged, at } = applyOrderTerms(local, body);
+  persistRideOrders(list.map((o) => (o && o.id === orderId ? next : o)));
+  // The open local offers on the order follow the edit, as the server's do.
+  reconcileResponsesAfterOrderEdit(orderId, { priceChanged, termsChanged, at });
+  return next;
 }
 
 // POLL the realtime cursor. Returns { tripId, status, events, cursor }; pass the prior cursor as
@@ -1041,6 +1222,21 @@ export function countCompletedPassengerTrips() {
   return { total: completed.length, thisWeek };
 }
 
+// #1185 — the same two counts with the backend ON. There a completed ride is a row of the server
+// history, not of this device's order store: a driver who drove on another device, or whose order
+// was never mirrored here, read «0 поездок» after a completed ride. `entries` is the viewer's
+// history as listHistoryFromBackend() returns it (rows exist for COMPLETED rides only, the newest
+// 100); only the rides the viewer drove are counted.
+export function countDriverHistoryTrips(entries, now = Date.now()) {
+  const driven = (Array.isArray(entries) ? entries : []).filter((e) => e && e.role === 'driver');
+  const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+  const thisWeek = driven.filter((e) => {
+    const t = Date.parse(e.completedAt || '');
+    return Number.isFinite(t) && t >= weekAgo;
+  }).length;
+  return { total: driven.length, thisWeek };
+}
+
 // ── Ride order → Feed projection (BD-RIDE-ORDER-UNIFY-01) ──────
 // Read-side adapter: surfaces map-created CREATED ride orders as
 // passenger ride cards in Feed without duplicating them into
@@ -1145,6 +1341,10 @@ export function rideOrderToFeedPost(order, { authority = 'backend' } = {}) {
     rideOrderStatus: order.status,
     createdAt: Date.parse(order.createdAt) || Date.now(),
     createdByCurrentUser,
+    // #1188 — when the owner last changed the terms / the price (timestamps only). A driver's own
+    // offer older than them was made for the previous terms, or rejected by the new price.
+    termsChangedAt: typeof order.termsChangedAt === 'string' ? order.termsChangedAt : null,
+    priceChangedAt: typeof order.priceChangedAt === 'string' ? order.priceChangedAt : null,
   };
 }
 
