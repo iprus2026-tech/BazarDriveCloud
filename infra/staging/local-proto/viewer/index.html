@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Снимок сервиса · BazarDrive</title>
+  <link rel="stylesheet" href="/viewer.css">
+  <script type="module" src="/viewer.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p class="context">BazarDrive / Синтетический сервис</p><h1>Снимок сервиса</h1></div>
+      <button id="refresh" type="button">Прочитать снимок</button>
+    </header>
+    <section id="summary" data-freshness="UNKNOWN" aria-label="Состояние и свежесть">
+      <div><h2>Текущий статус</h2><strong id="current">UNKNOWN</strong></div>
+      <div><h2>Свежесть наблюдения</h2><strong id="freshness">UNKNOWN</strong></div>
+    </section>
+    <p id="notice" role="status">Подтверждённого наблюдения нет.</p>
+    <dl>
+      <div><dt>Источник</dt><dd id="source">synthetic-fixture</dd></div>
+      <div><dt>Экземпляр источника</dt><dd id="instance">—</dd></div>
+      <div><dt>Поколение</dt><dd id="generation">—</dd></div>
+      <div><dt>Время наблюдения (UTC)</dt><dd id="observed">—</dd></div>
+      <div><dt>Возраст при выводе</dt><dd id="age">—</dd></div>
+      <div><dt>Релиз фикстуры</dt><dd id="release">—</dd></div>
+    </dl>
+    <footer>Автоопрос: 30 с. В скрытой вкладке опрос приостановлен.</footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,25 @@
+:root { color-scheme: light; font-family: Inter, "Segoe UI", sans-serif; color: #172923; background: #f5f7f5; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 46rem; margin: 7vh auto; padding: 1.5rem; }
+header, #summary, dl div { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.context, footer, dt, h2 { color: #475b52; }
+.context { margin: 0; font-size: .9rem; }
+h1 { margin: .4rem 0 0; font-size: clamp(1.8rem, 5vw, 2.8rem); line-height: 1.1; }
+button { padding: .7rem 1rem; border: 1px solid #52675c; border-radius: .4rem; background: #fff; color: inherit; font: inherit; cursor: pointer; }
+button:hover, button:focus-visible { background: #e7f2eb; }
+#summary { justify-content: flex-start; gap: 3rem; padding: 1.25rem; margin-top: 2rem; background: #fff; border-left: .3rem solid #65766e; }
+#summary[data-freshness="STALE"] { border-color: #9c610a; }
+h2 { font-size: .9rem; font-weight: normal; margin: 0 0 .4rem; }
+strong, dd { font-family: ui-monospace, Consolas, monospace; }
+strong { font-size: 1.3rem; }
+#notice { color: #794908; }
+dl { margin: 1.5rem 0; }
+dl div { padding: .65rem 0; border-bottom: 1px solid #ced8d1; }
+dd { margin: 0; overflow-wrap: anywhere; }
+footer { font-size: .9rem; }
+@media (max-width: 32rem) {
+  header, dl div { align-items: flex-start; flex-direction: column; gap: .4rem; }
+  button { margin-top: .75rem; }
+  #summary { flex-wrap: wrap; gap: 1rem; }
+}
