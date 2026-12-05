@@ -1,0 +1,64 @@
+# Render only trusted endpoints and a validated slot (blue or green).
+worker_processes 1;
+pid logs/nginx.pid;
+error_log logs/error.log warn;
+
+events {
+    worker_connections 256;
+}
+
+http {
+    server_tokens off;
+    access_log off;
+
+    # Keep writable state under the prefix, including paths initialized at startup.
+    client_body_temp_path temp/client;
+    proxy_temp_path temp/proxy;
+    fastcgi_temp_path temp/fastcgi;
+    uwsgi_temp_path temp/uwsgi;
+    scgi_temp_path temp/scgi;
+
+    map_hash_bucket_size 128;
+    map $http_x_staging_invoker_token $staging_auth_ok {
+        default 0;
+        include auth.entries;
+    }
+
+    upstream slot_blue  { server @@BLUE_ENDPOINT@@; }
+    upstream slot_green { server @@GREEN_ENDPOINT@@; }
+
+    server {
+        listen @@LISTEN_ENDPOINT@@;
+        default_type application/json;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Staging-Invoker-Token "";
+        # Only the gateway supplies the routing metadata.
+        proxy_hide_header X-Staging-Slot;
+        proxy_intercept_errors off;
+
+        error_page 401 = @staging_unauth;
+        location @staging_unauth {
+            return 401 '{"error":"STAGING_AUTH_REQUIRED"}';
+        }
+
+        location ~ ^/_candidate/(?<candidate_slot>blue|green)(?<candidate_path>/api/.*)$ {
+            if ($staging_auth_ok != 1) { return 401; }
+            add_header X-Staging-Slot $candidate_slot always;
+            proxy_pass http://slot_$candidate_slot$candidate_path$is_args$args;
+        }
+
+        location /api/ {
+            if ($staging_auth_ok != 1) { return 401; }
+            add_header X-Staging-Slot @@ACTIVE_SLOT@@ always;
+            proxy_pass http://slot_@@ACTIVE_SLOT@@;
+        }
+
+        location / {
+            return 404 '{"error":"NOT_FOUND"}';
+        }
+    }
+}
