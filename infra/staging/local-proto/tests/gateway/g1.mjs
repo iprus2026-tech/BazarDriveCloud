@@ -81,6 +81,20 @@ async function request(port, route, token) {
   return { status: response.statusCode, body: Buffer.concat(chunks), slotHeaders };
 }
 
+// Also usable offline with sanitized, recorded observations. No credential value is needed.
+export function assertG1Observation(actual, expected) {
+  assert.equal(actual.status, expected.status, 'Wrong HTTP status');
+  assert(actual.body.equals(Buffer.from(expected.body)), 'Wrong HTTP entity bytes');
+  assert.deepEqual(actual.slotHeaders, expected.slotHeaders, 'Wrong or duplicate slot metadata');
+  assert.deepEqual(actual.effects, expected.effects, 'Wrong upstream request counts [blue, green]');
+  if (expected.upstreamURL !== null) {
+    assert.deepEqual(actual.upstreamRequest, { url: expected.upstreamURL, receivedInvokerToken: false },
+      'Upstream must receive the original API path/query and no invocation credential');
+  }
+  assert.deepEqual(actual.malformed, [0, 0], 'Malformed upstream request');
+  if (!expected.slotHeaders.length) assert.deepEqual(actual.connections, [0, 0], 'Denied request opened an upstream connection');
+}
+
 async function runMatrix(active, ports, upstreams, credential) {
   const routes = [{ name: 'normal', prefix: '', slot: active },
     ...slots.map(slot => ({ name: 'candidate-' + slot, prefix: '/_candidate/' + slot, slot }))];
@@ -96,8 +110,13 @@ async function runMatrix(active, ports, upstreams, credential) {
       const upstream401 = sample.name === 'upstream-401';
       const target = '/api/g1/' + (upstream401 ? 'private' : 'ok') + '?round=' + active + '&probe=1';
       const before = slots.map(slot => upstreams[slot].state.count);
+      const badBefore = upstreamCounts(upstreams, 'malformed');
+      const connBefore = upstreamCounts(upstreams, 'connections');
       const result = await request(ports.gateway, route.prefix + target, sample.token);
       const effects = slots.map((slot, i) => upstreams[slot].state.count - before[i]);
+      const malformed = slots.map((s, i) => upstreams[s].state.malformed - badBefore[i]);
+      const connections = slots.map((s, i) => upstreams[s].state.connections - connBefore[i]);
+      const upstreamRequest = effects[slots.indexOf(route.slot)] ? upstreams[route.slot].state.last : null;
       const expectedStatus = admitted && !upstream401 ? 200 : 401;
       const expectedBody = admitted
         ? (upstream401 ? '{"error":"UNAUTHENTICATED"}' : JSON.stringify({ servedBy: route.slot }))
@@ -105,16 +124,82 @@ async function runMatrix(active, ports, upstreams, credential) {
       const expectedEffects = slots.map(slot => Number(admitted && slot === route.slot));
       emit({ event: 'observation', active, route: route.name, sample: sample.name, status: result.status,
         bodySHA256: sha256(result.body), slotHeaderCount: result.slotHeaders.length,
-        slotHeaders: result.slotHeaders.map(v => slots.includes(v) ? v : 'unexpected'), effects });
-      assert.equal(result.status, expectedStatus, 'Wrong HTTP status');
-      assert(result.body.equals(Buffer.from(expectedBody)), 'Wrong HTTP entity bytes');
-      assert.deepEqual(result.slotHeaders, admitted ? [route.slot] : [], 'Wrong or duplicate slot metadata');
-      assert.deepEqual(effects, expectedEffects, 'Wrong upstream request counts [blue, green]');
-      if (admitted) {
-        assert.deepEqual(upstreams[route.slot].state.last, { url: target, receivedInvokerToken: false },
-          'Upstream must receive the original API path/query and no invocation credential');
-      }
+        slotHeaders: result.slotHeaders.map(v => slots.includes(v) ? v : 'unexpected'), effects, malformed, connections,
+        receivedInvokerToken: upstreamRequest?.receivedInvokerToken ?? null });
+      assertG1Observation({ ...result, effects, malformed, connections, upstreamRequest }, {
+        status: expectedStatus, body: expectedBody, slotHeaders: admitted ? [route.slot] : [],
+        effects: expectedEffects, upstreamURL: admitted ? target : null,
+      });
     }
+  }
+}
+
+const uriSamples = [
+  ['plain', 'plain?probe=1'],
+  ['space', 'space%20here?probe=1&q=a%2Bb'],
+  ['utf8', '%D0%BF%D1%83%D1%82%D1%8C'],
+  ['plus', 'a%2Bb?lower=%2b'],
+  ['percent', 'value%25?percent=%25'],
+  ['separators-in-data', 'a%2fb%3Fc%23d%3Be?val=x%26y'],
+  ['repeated-query', 'list?k=first&k=second&k=third'],
+  ['empty-values', 'items?empty=&k=one&k=&flag'],
+  ['no-query', 'no-query'],
+];
+
+function upstreamCounts(upstreams, field) {
+  return slots.map(slot => upstreams[slot].state[field]);
+}
+
+async function checkUri(active, ports, upstreams, credential, sample, sent, wanted, slot, totals) {
+  const before = upstreamCounts(upstreams, 'count');
+  const badBefore = upstreamCounts(upstreams, 'malformed');
+  const connBefore = upstreamCounts(upstreams, 'connections');
+  const reply = await request(ports.gateway, sent, credential);
+  const delta = slots.map((s, i) => upstreams[s].state.count - before[i]);
+  const malformed = slots.map((s, i) => upstreams[s].state.malformed - badBefore[i]);
+  const connections = slots.map((s, i) => upstreams[s].state.connections - connBefore[i]);
+  const targets = slots.map((s, i) => delta[i] ? upstreams[s].state.last.url : null);
+  const credentialSeen = slots.some((s, i) => delta[i] && upstreams[s].state.last.receivedInvokerToken);
+  const admitted = slot !== null;
+  const expectedStatus = admitted ? 200 : 404;
+  const expectedBody = admitted ? JSON.stringify({ servedBy: slot }) : '{"error":"NOT_FOUND"}';
+  const rightTarget = !admitted || (typeof targets[slots.indexOf(slot)] === 'string' &&
+    Buffer.from(targets[slots.indexOf(slot)], 'latin1').equals(Buffer.from(wanted, 'ascii')));
+  const pass = reply.status === expectedStatus && reply.body.equals(Buffer.from(expectedBody)) &&
+    reply.slotHeaders.length === Number(admitted) && (!admitted || reply.slotHeaders[0] === slot) &&
+    delta.every((count, i) => count === Number(slots[i] === slot)) && malformed.every(n => n === 0) &&
+    (admitted || connections.every(n => n === 0)) && rightTarget && !credentialSeen;
+  emit({ event: 'uri-observation', active, sample, sent, expectedTarget: wanted, expectedSlot: slot,
+    status: reply.status, expectedStatus, bodySHA256: sha256(reply.body), expectedBodySHA256: sha256(expectedBody),
+    slotHeaders: reply.slotHeaders.map(v => slots.includes(v) ? v : 'unexpected'), effects: delta,
+    malformed, connections, observedTargets: targets, credentialSeen, pass });
+  totals.uriCases += 1;
+  if (!pass) totals.uriFailures += 1;
+}
+
+async function runUriMatrix(active, ports, upstreams, credential, totals) {
+  for (const [sample, suffix] of uriSamples) {
+    const target = '/api/g1/uri/' + suffix;
+    await checkUri(active, ports, upstreams, credential, sample, target, target, active, totals);
+    for (const slot of slots) {
+      await checkUri(active, ports, upstreams, credential, sample,
+        '/_candidate/' + slot + target, target, slot, totals);
+    }
+  }
+  // These are not canonical routing prefixes even when location matching
+  // could normalize them to the spelling of an admitted route.
+  const rejected = [
+    ['normal-encoded-prefix', '/api%2Fg1/uri/plain'],
+    ['normal-extra-slash', '//api/g1/uri/plain'],
+    ['unlisted-slot', '/_candidate/other/api/g1/uri/plain'],
+    ['missing-api-prefix', '/_candidate/green/g1/uri/plain'],
+  ];
+  for (const slot of slots) {
+    rejected.push([slot + '-encoded-prefix', '/_candidate/' + slot + '%2Fapi/g1/uri/plain']);
+    rejected.push([slot + '-extra-slash', '/_candidate//' + slot + '/api/g1/uri/plain']);
+  }
+  for (const [sample, sent] of rejected) {
+    await checkUri(active, ports, upstreams, credential, sample, sent, null, null, totals);
   }
 }
 
@@ -146,7 +231,7 @@ async function stopChild(binary, child, exited, args, prefix) {
   throw new Error('Nginx required forced cleanup; G1 not passed');
 }
 
-async function runPhase(binary, prefix, template, active, ports, upstreams, credential) {
+async function runPhase(binary, prefix, template, active, ports, upstreams, credential, totals) {
   await preparePrefix(prefix, template, active, ports, credential);
   const args = ['-p', prefix.replaceAll('\\', '/') + '/', '-c', 'nginx.conf', '-e', 'stderr'];
   await checkFreePort(ports.gateway);
@@ -179,7 +264,10 @@ async function runPhase(binary, prefix, template, active, ports, upstreams, cred
       }
       await delay(50);
     }
+    const beforeG1 = upstreamCounts(upstreams, 'count');
     await runMatrix(active, ports, upstreams, credential);
+    slots.forEach((s, i) => { totals.g1[i] += upstreams[s].state.count - beforeG1[i]; });
+    await runUriMatrix(active, ports, upstreams, credential, totals);
     assert(child.exitCode === null && child.signalCode === null, 'Nginx exited before phase completion');
   } finally {
     await stopChild(binary, child, exited, args, prefix);
@@ -205,6 +293,7 @@ async function main() {
   const ports = { gateway: basePort, blue: basePort + 1, green: basePort + 2 };
   const dir = await mkdtemp(path.join(qa, 'g1-'));
   const upstreams = {};
+  const totals = { g1: [0, 0], uriCases: 0, uriFailures: 0 };
   const timer = setTimeout(interrupt, 60_000);
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
@@ -216,9 +305,9 @@ async function main() {
     for (const slot of slots) upstreams[slot] = await startUpstream(slot, ports[slot]);
     const credential = 'g1-' + randomBytes(24).toString('hex');
     for (const active of slots) {
-      await runPhase(binary, path.join(dir, active), template, active, ports, upstreams, credential);
+      await runPhase(binary, path.join(dir, active), template, active, ports, upstreams, credential, totals);
     }
-    assert.deepEqual(slots.map(slot => upstreams[slot].state.count), [6, 6]);
+    assert.deepEqual(totals.g1, [6, 6]);
   } finally {
     clearTimeout(timer);
     try {
@@ -236,9 +325,13 @@ async function main() {
   interrupted.signal.throwIfAborted();
   emit({ result: 'G1_PASS', platform: process.platform, cases: 30, denied: 18, admitted: 12,
     upstreamRequests: { blue: 6, green: 6 }, cleanup: 'complete' });
+  emit({ result: 'URI_MATRIX', platform: process.platform, cases: totals.uriCases, failures: totals.uriFailures });
+  assert.equal(totals.uriFailures, 0, 'URI request-target contract failed');
 }
 
-main().catch(error => {
-  console.error('G1 not passed:', error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.relative(fileURLToPath(import.meta.url), process.argv[1]) === '') {
+  main().catch(error => {
+    console.error('G1 not passed:', error.message);
+    process.exitCode = 1;
+  });
+}

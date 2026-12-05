@@ -45,20 +45,30 @@ http {
             return 401 '{"error":"STAGING_AUTH_REQUIRED"}';
         }
 
-        location ~ ^/_candidate/(?<candidate_slot>blue|green)(?<candidate_path>/api/.*)$ {
+        error_page 404 = @unknown_route;
+        location @unknown_route {
+            return 404 '{"error":"NOT_FOUND"}';
+        }
+
+        # location sees a normalized URI. Only strip a matching literal prefix
+        # from the original URI; its captured suffix already includes the query.
+        location ~ ^/_candidate/(?<candidate_slot>blue|green)/api/ {
+            if ($request_uri !~ "^/_candidate/(?<wire_slot>blue|green)(?<wire_api_target>/api/.*)$") { return 404; }
+            if ($wire_slot != $candidate_slot) { return 404; }
             if ($staging_auth_ok != 1) { return 401; }
             add_header X-Staging-Slot $candidate_slot always;
-            proxy_pass http://slot_$candidate_slot$candidate_path$is_args$args;
+            proxy_pass http://slot_$candidate_slot$wire_api_target;
         }
 
         location /api/ {
+            if ($request_uri !~ "^/api/") { return 404; }
             if ($staging_auth_ok != 1) { return 401; }
             add_header X-Staging-Slot @@ACTIVE_SLOT@@ always;
             proxy_pass http://slot_@@ACTIVE_SLOT@@;
         }
 
         location / {
-            return 404 '{"error":"NOT_FOUND"}';
+            return 404;
         }
     }
 }

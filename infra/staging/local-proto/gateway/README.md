@@ -9,6 +9,17 @@
 
 Локальный 401 обрабатывается в отдельной named location, где slot header не добавляется. При проксировании `proxy_intercept_errors off` сохраняет HTTP status и **байты тела** ответа приложения, в том числе upstream-401 `UNAUTHENTICATED`. Gateway удаляет чужие одноимённые response headers и выдаёт ровно один свой `X-Staging-Slot` на допущенном маршруте. `X-Staging-Invoker-Token` до backend не передаётся. Неизвестный маршрут получает 404.
 
+## Сохранение API request-target
+
+**Граница URI.** [Nginx выбирает location по нормализованному URI](https://nginx.org/en/docs/http/ngx_http_core_module.html#location),
+а [`$request_uri`](https://nginx.org/en/docs/http/ngx_http_core_module.html#var_request_uri) содержит исходный URI вместе с аргументами.
+Для normal нужен буквальный префикс `/api/`. Для candidate исходная строка должна начинаться ровно с
+`/_candidate/blue/api/` или `/_candidate/green/api/`, а её slot должен совпасть со слотом выбранного location.
+Иначе — локальный 404 `NOT_FOUND`, без slot header, соединения или запроса к upstream. Неизвестный slot не выбирает backend.
+Normal передаёт исходный URI без замены. Candidate снимает только `/_candidate/<slot>` с исходной строки:
+в [proxy_pass с переменными](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) уже передаются `/api/…` и исходный query.
+Повторного декодирования, экранирования или добавления args нет. Проценты и разделители в данных API не являются routing prefix.
+
 ## Входы шаблона
 
 | Marker / вход | Кто и что задаёт |
@@ -45,7 +56,12 @@ node infra/staging/local-proto/tests/gateway/g1.mjs ABSOLUTE_NGINX ABSOLUTE_QA_D
 
 [Fake upstream](../tests/gateway/fake-upstream.mjs) считает каждый запрос, в том числе ошибочный, и намеренно возвращает конфликтующие slot headers. Тест сравнивает raw response headers, status и тело, проверяет API URI и отсутствие invocation credential у получателя. В stdout — JSON-строки: фактические status, хеши тел, количество/класс slot headers и эффекты в порядке BLUE/GREEN. Содержимое credential не выводится.
 
-Один worker, два fake listener в процессе harness, до 30 строк матрицы; startup 5 s, запрос 2 s / до 4096 B, общий бюджет матрицы 60 s. Завершение адресовано только запущенному тестом Nginx с собственным prefix/PID. Затем закрываются fake listeners, удаляется только созданный временный подкаталог и проверяется освобождение портов. При нарушении ожидания, истечении времени или ошибке cleanup тест завершается неуспешно. Отсутствие подходящего Nginx означает **G1 NOT_RUN**, а не PASS по `nginx -t`, grep или ответу Node-сервера.
+Отдельная URI-матрица не заменяет 30 строк G1: девять допустимых request-target × три маршрута × два назначения active,
+затем восемь недопустимых форм на каждое назначение. Сравниваются байты исходного API path/query у fake backend,
+включая percent-encoded UTF-8/разделители, регистр escapes, повторяющиеся и пустые параметры и отсутствие query.
+Счётчики разобранных запросов, ошибок HTTP-парсера и соединений раздельны: ноль разобранных запросов сам по себе не доказывает отсутствия обращения.
+
+Один worker, два fake listener в процессе harness; startup 5 s, запрос 2 s / до 4096 B, общий бюджет матриц 60 s. Завершение адресовано только запущенному тестом Nginx с собственным prefix/PID. Затем закрываются fake listeners, удаляется только созданный временный подкаталог и проверяется освобождение портов. При нарушении ожидания, истечении времени или ошибке cleanup тест завершается неуспешно. Отсутствие подходящего Nginx означает **G1 NOT_RUN**, а не PASS по `nginx -t`, grep или ответу Node-сервера.
 
 ## Происхождение
 
