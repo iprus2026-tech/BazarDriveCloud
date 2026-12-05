@@ -1,0 +1,720 @@
+---
+id: BD-DOCS-056
+docType: process
+title: Repository agent reference
+owner: docs-contract-agent
+status: review
+revision: 2026-12-05
+effectiveFrom: 2026-12-05
+visibleFor: [developer, designer, dispatcher, qa]
+sourceOfTruth: repo
+related:
+  files: [AGENTS.md, CLAUDE.md, public/src/app.js, docs/screen-contracts.md, docs/flow-contracts.md]
+tags: [governance, agents, runtime, checks]
+slug: /governance/agent-reference
+---
+
+# Repository agent reference
+
+The shared rules in the root `AGENTS.md` apply to every role. Use these details for the area you are assigned; they do not grant an assignment, a live operation, publication or merge. Paths in code spans are relative to the repository root unless identified as routes. The registered product and its contracts, not this guide, decide shipped behavior.
+
+## Product session boundaries
+
+B2-A explicit Passenger/Driver Profile and backend-enabled Settings logout is
+wired server-first: confirmed current-session revoke precedes guarded local detach.
+B2-B1 Guest and actual full-onboarding root abandonment also revoke already-owned
+stable/installed/recovered sessions before local detach. Ordinary step Back and
+verify-phone-only Back do not revoke. B2-B2 R1 best-effort revokes a successful,
+client-observed OTP bearer when that onboarding attempt has already lost UI
+ownership, without installing the bearer locally. A lost verify response or a
+failed cleanup still needs a later server guarantee. Account switch (B2-C)
+remains deferred. Backend-OFF behavior is unchanged: Profile remains local,
+Settings remains demo-only, and Guest/Back keep their local/demo paths.
+See the [Backend Spine Inspector](../processes/backend-spine-inspector.md) for the per-route truth, including chat, ride-state, orders, places, Telegram and pilot limitations.
+
+## Main source of truth
+
+Before changing routes, screens, or flow documentation, check:
+
+- `public/src/app.js`
+- `public/src/router.js`
+- `docs/screen-contracts.md`
+- `docs/flow-contracts.md`
+- `docs/screen-map.md`
+- `docs/design-registry.json`
+- `docs/full-flow-map.md`
+- `docs/screen-transitions.md`
+- `docs/missing-screens.md`
+
+Do not invent routes or files if the runtime already has a registered route or shipped screen.
+
+## Current route truth
+
+Use registered runtime routes from `public/src/app.js`. Important routes:
+- `/welcome`
+- `/onboarding`
+- `/feed`
+- `/post?id=...`
+- `/new`
+- `/map`
+- `/location-permission`
+- `/route-picker`
+- `/route-preview`
+- `/order-map-draft`
+- `/order-map-draft?orderId=...` (edit mode of the caller's own open order — see Order Map Draft flow note)
+- `/order/<id>` (Order Detail; `/order` is the exact-registration anchor — see Order Detail flow note)
+- `/responses`
+- `/respond?postId=...`
+- `/chat?tripId=...`
+- `/chat?responseId=...`
+- `/trip-confirmation`
+- `/active-ride?role=passenger&tripId=...`
+- `/active-ride?role=driver&tripId=...`
+- `/driver-map`
+- `/profile`
+- `/profile?role=driver&pane=payouts`
+- `/receipt?tripId=...`
+- `/rules`
+- `/inbox`
+- `/daily-communication`
+- `/settings` (shared role-aware shell; `?role=driver` only steers the «Назад» target)
+- `/ops/screens` (ScreenOps dev/docs tool — registered but **not** in the product tabbar; see ScreenOps flow note)
+
+Do not use old sandbox file names (feed.jsx, route-picker.jsx, etc).
+Use real runtime paths (public/src/screens/feed.js, etc).
+
+## Known flow details
+
+### Onboarding
+`/onboarding` has more than one entry point, and they resolve differently — do not
+collapse them:
+- The first-run Start path (`welcome.js`'s `startLoading()`) never calls
+  `go('/onboarding')` itself — after role + permissions + loading it routes to
+  `/driver-map` or `/feed` (or runs a pending action). Backend OFF: that is where the
+  user lands. Backend ON: the session admission guard (`sessionRouteAdmission()` in
+  `auth_session_bootstrap.js`, wired in `app.js`) sends an anonymous user from those
+  routes to `/onboarding`, so the first run continues there — and onboarding opens on
+  the phone step, not on «Кто вы?», because the role was just chosen
+  (`roleAlreadyChosen()` in `onboarding.js`; «Назад» still reaches the role step).
+- Only the welcome `Войти` handler calls bare `go('/onboarding')` (no role yet, so it
+  opens on the role step); on `finish()`, a pending action wins if one is set,
+  otherwise passenger -> `/feed`, driver -> `/profile` (never back to `/welcome`).
+- `#/onboarding?step=phone` is a separate deep-link re-entry, called only by
+  `profile.js` (`#pfp-verify-getcode` / `#pfp-verify-confirm`). Completing it calls
+  `completePhoneVerification()`, which navigates to the fixed `verifyReturnRoute()`
+  (`/profile` or `/profile?role=passenger`) — it does not call `consumePendingAction()`.
+
+### Feed
+- Feed card tap goes to `/post?id=...`.
+- Feed does not directly open `/order/<id>`.
+
+### Post Detail
+- `/post?id=...` is its own shipped gate.
+- `post_detail.js` owns primary-action decisions: respond, chat, own post, accept/order flows.
+
+### Map
+`/map` has two shipped branches:
+- choose route / manual route -> `/route-picker`
+- my-location -> `/location-permission`
+
+### Location Permission
+Runtime behavior:
+- allow -> `/map?state=default`
+- manual -> `/route-picker`
+- back -> `/map`
+Do not collapse allow and manual into the same destination.
+
+### Order Map Draft
+Submit does not navigate directly. Runtime behavior:
+- `handlePublish` creates the order.
+- The screen re-renders the success card with `lastOrder`.
+- User taps success CTA responses or my-order.
+- `handleAction` navigates to `/responses?orderId=...&state=empty`.
+Docs and smoke expectations must preserve the success-card state before the CTA tap.
+A reload or re-entry with the same route restores that order's card (`findOwnOpenOrderForRoute`),
+not a fresh form.
+
+Edit mode (#1188): `/order-map-draft?orderId=<id>` — entered from «Изменить заказ» on
+`/responses` — edits the caller's own `CREATED` order in place: price, time, comment; the route
+is fixed (another route is a new order). It sends only the changed terms through
+`updateOwnOrderTerms()` (backend ON: `PATCH /api/v1/orders/:orderId`; OFF: the local store and
+its local offers) and returns to `/responses?orderId=...`. It never touches the new-order draft.
+
+### Responses
+Selecting a driver builds active ride:
+`/active-ride?role=passenger&tripId=<tripId>&status=DRIVER_EN_ROUTE`
+
+### Respond
+`/respond` requires postId: `/respond?postId=...`
+Driver offer variant: success overlay with two CTAs (not an auto-redirect):
+- `Открыть чат` -> `/chat?responseId=resp_<post.id>&role=driver`
+- `В ленту` -> `/feed`
+Marketplace variant: success overlay -> `/feed`
+No marketplace chat handoff today.
+
+### Driver Map
+Accepted-card button opens:
+`/active-ride?role=driver&tripId=...&status=ACCEPTED`
+Bare `/active-ride?role=driver` can fall into fallback/demo behavior.
+
+### Order Detail
+Primary actions re-render in place.
+Driver open-active-ride: `/active-ride?role=driver&tripId=...`
+No `status=ACCEPTED` is appended by `order_detail.js`.
+
+### Driver Earnings
+Close does not immediately navigate to `/driver-map`.
+Runtime pattern: close -> loading -> closed card -> button -> /driver-map
+
+### Rules
+Rules sections are static read-only articles. No section-detail route today.
+The search field is a real client-side filter over the sections + documents (with a
+no-results state); documents present an honest «Скоро» state — there are no downloadable
+files (no backend). No silent no-op controls (the old no-op search icon / download buttons
+were removed in #763). Contract: `docs/screen-contracts.md` (BD-RULES-01).
+
+### Notifications
+Audit `/inbox` before creating `/notifications`.
+Known entry points: passenger: #pfp-notif-btn, driver: #pf2-act-notif
+Both entry points navigate to `/inbox` via `go('/inbox')` (profile.js): #pfp-notif-btn is a bell icon, #pf2-act-notif is an action row with a chevron (a navigation affordance) — it no longer toggles notificationsEnabled.
+Future notification work must decide: reuse /inbox or consciously split /notifications after audit.
+Do not silently orphan `/inbox`.
+
+### Daily Communication
+`/daily-communication` (`daily_communication.js`) is a runtime PWA prototype only —
+backend, DB, dispatcher, and real push/SMS/Telegram delivery are unchanged. Contract
+source of truth: `docs/daily-communication-contract.md` (BD-DAILY-COMM-01), including
+its `communication_threads` / `communication_messages` target backend shape and
+`OPEN -> ACK_REQUIRED/NEEDS_ACTION -> ACKNOWLEDGED -> RESOLVED` state machine (any
+state can jump straight to `RESOLVED`, `ACK_REQUIRED` can escalate to
+`NEEDS_ACTION`) — not one-way: a new message reopens `ACKNOWLEDGED`/`RESOLVED`
+back to `OPEN`.
+
+### Moderation
+Wire inert standalone report CTAs (e.g. Order Detail data-action="report-order").
+Preserve in-ride safety report sheet behavior.
+Do not reroute BD-RIDE-P-07 safety report to /report.
+
+### ScreenOps (dev/docs)
+`/ops/screens` is a dev/docs tool, not a passenger/driver feature. Registered in `public/src/app.js` but intentionally NOT in the tabbar.
+It is exempt from the first-run welcome guard via `DEV_DOCS_ROUTES` in `public/src/router.js`; product routes keep the guard unchanged.
+Modules live under `public/src/ops/` (`ops_registry.js`, `ops_mel_store.js`, `templates/`, `connectors/`); the dashboard talks to the connector seam, not the templates/registry directly.
+MEL cards persist in `localStorage` (`bazardrive.ops.mel.v1`), deliberately outside the user-scoped storage boundary (a normal logout must not wipe them).
+The contract source of truth is [the ScreenOps manual](../processes/screenops-mini-yonder.md) (BD-DOCS-040; published slug `/docs/screenops`). Pinned by `scripts/smoke-ops-screens.mjs`.
+
+## Local verification
+
+For an authorized local write slice (not a strictly read-only audit), use these checks before PR:
+```
+git status
+git diff --stat
+git diff --name-only
+node scripts/check.mjs
+node scripts/dispatcher.mjs
+```
+If a script is missing, report that clearly instead of inventing a result.
+
+Two more standalone root scripts exist outside the `check.mjs`/`dispatcher.mjs`
+pair: `scripts/check-precache-drift.mjs` (SW precache drift guard — see
+sw-offline-agent) and `scripts/build_icons.py` (PWA icon asset generation).
+
+### Static-data gate (BD-DATA-STATIC-01)
+
+`node scripts/check.mjs` runs `scripts/smoke-static-data-inventory.mjs`, the
+backend-readiness gate (#636). It inventories every `localStorage` /
+`sessionStorage` key accessed in `public/src/**` — resolving the key argument at
+each call site (incl. through a *recognized* `safeLocalStorage()` / `localStorage`
+alias) and every bare `bazardrive.*` / `profileTripDemo` string literal. Each key
+must be classified in the gate's manifest, or the check fails on an orphan key, an
+unresolved dynamic key, or access through an unrecognized storage handle.
+
+Boundary keys (cleared **and** not-cleared `documented: true`) must also be
+documented in `public/src/storage_boundary.js`'s audit comment; a *cleared*
+user-scoped key must additionally be wired into `clearUserScopedStorage()` (the
+gate behaviourally asserts it is cleared). Dev/transient keys (`documented: false`,
+e.g. `ops.mel.v1`, `bd-reloading`) must stay **OUT** of `storage_boundary.js`. The
+gate's own header is the full contract — keep it in sync when you add, rename, or
+remove a key.
+
+## Mini-Yonder documentation governance
+
+The `docs-site/` Docusaurus layer is governed by Mini-Yonder (added in
+BD-DOCS-SITE-01/02/03/04B/06). It has four validators, wired into `docs-site`
+`npm run check` and the `docs-site-ci` workflow:
+
+- `docs-site/scripts/validate-frontmatter.mjs` (`npm run validate:frontmatter`)
+  — enforces the metadata-passport frontmatter on `docs-site/docs/**/*.{md,mdx}`.
+- `docs-site/scripts/validate-document-registry.mjs` (`npm run validate:registry`)
+  — strictly validates `docs-site/governance/document-registry.json` and
+  warns (`UNACCOUNTED_DOCUMENT`, warn-only today) about legacy docs not yet
+  registered.
+- `docs-site/scripts/validate-mini-yonder-core.mjs` (`npm run validate:self`)
+  — strictly validates `docs-site/governance/mini-yonder-core.json`, the
+  inventory of Mini-Yonder's own core files (no self-reference loop; generated
+  output may never be a core file).
+- `docs-site/scripts/validate-navigation.mjs` (`npm run validate:nav`,
+  BD-DOCS-SITE-06) — strictly validates docs-site navigation: every `sidebars.js`
+  entry must resolve to a governed doc (no dangling or `_templates/` scaffold
+  entries), and the repository file inventory page must stay in the sidebar,
+  linked from the index, and keep its clean slug.
+
+It also has a report-only repository inventory,
+`docs-site/scripts/scan-repository-inventory.mjs` (`npm run inventory:repo`,
+BD-DOCS-SITE-05), which scans and classifies the whole repository tree (code/docs
+awareness) and warns about unaccounted legacy docs and unlinked runtime files. It
+is **not** a validator — it never fails the build and is **not** part of
+`npm run check`.
+
+Do not change validator logic, the registry, the core manifest, or the inventory
+scanner in a docs-content task — that is a separate, explicitly-scoped change.
+
+### A. Docs-site documents
+
+If a PR touches `docs-site/docs/**/*.md` or `docs-site/docs/**/*.mdx`, every agent must run:
+
+```
+cd docs-site
+npm run validate:frontmatter
+npm run check
+```
+
+and must confirm every new/changed document carries a valid **BD passport**
+(frontmatter `id` starting with `BD-`, plus the required `docType`, `title`,
+`owner`, `status`, `revision`, `effectiveFrom`, `visibleFor`, `tags`).
+
+### B. Legacy documents
+
+If a PR touches `README.md`, `ROADMAP.md`, `docs/**/*.md`, or `docs/**/*.json`,
+every agent must run:
+
+```
+cd docs-site
+npm run validate:registry
+```
+
+and must report:
+
+- the registered legacy docs count,
+- the `UNACCOUNTED_DOCUMENT` count (and list), and
+- an explanation if a newly added/changed legacy doc is left unaccounted
+  (warn-only is acceptable for now, but the choice must be stated).
+
+### C. Documentation PR checks
+
+If a PR touches `docs-site/`, `README.md`, `ROADMAP.md`, or `docs/**`, run the
+full sequence:
+
+```
+cd docs-site
+npm run validate:frontmatter
+npm run validate:registry
+npm run validate:self
+npm run validate:nav
+npm run check
+npm run build
+cd ..
+node scripts/check.mjs
+node scripts/dispatcher.mjs
+```
+
+### C2. Mini-Yonder core files
+
+Mini-Yonder's own core files are listed in
+`docs-site/governance/mini-yonder-core.json` (the validators, the registry, the
+core manifest, the governance docs, the docs-site config/shell, the
+`docs-site-ci.yml` workflow, and both root agent instructions).
+
+If a PR touches any Mini-Yonder core file, every agent must run the full
+sequence:
+
+```
+cd docs-site
+npm run validate:frontmatter
+npm run validate:registry
+npm run validate:self
+npm run validate:nav
+npm run check
+npm run build
+cd ..
+node scripts/check.mjs
+node scripts/dispatcher.mjs
+```
+
+For **validator changes** (`docs-site/scripts/validate-*.mjs`), the report must
+additionally include **negative tests** showing the validator rejects malformed
+input (exit 1) and then accepts the restored, valid input.
+
+### D. Runtime PR docs impact
+
+If a PR touches runtime (`public/**`) or scripts (`scripts/**/*.mjs`), every agent should run the report-only repository inventory:
+
+```
+cd docs-site
+npm run inventory:repo
+cd ..
+```
+
+and the report must state:
+
+- docs impact checked: yes,
+- related docs updated: yes/no,
+- unlinked runtime warnings, if any (the `UNLINKED_RUNTIME` count from the scan),
+- why docs were not updated, if applicable.
+
+`inventory:repo` is **report-only** — it never fails the build and is not part
+of `npm run check`; its warnings are informational, not a merge blocker.
+
+### E. Merge gate
+
+Do not merge a documentation PR if any of these is true:
+
+- docs-site validation fails (`validate:frontmatter`),
+- registry structural validation fails (`validate:registry`),
+- core self-inventory validation fails (`validate:self`),
+- navigation validation fails (`validate:nav`),
+- CI is not green,
+- Codex has unresolved P0/P1/P2 findings,
+- active (non-outdated, unresolved) review threads remain.
+
+### F. Review threads
+
+Resolve a review thread only after:
+
+- the fix is present in the diff,
+- the relevant negative/positive checks pass, and
+- the user has allowed resolving / merging.
+
+## Operational summary
+
+Use the common HANDOFF in `AGENTS.md`. The role fields below are additions to that envelope, not separate handoff protocols. Routing a role or proposing a message does not authorize parallel work or external publication.
+
+dispatcher-agent routes the work,
+implementation-agent performs the scoped change,
+review-agent catches defects,
+smoke-agent guards regressions,
+css-ux-agent preserves Cloud Design parity,
+sw-offline-agent protects the PWA/offline layer,
+docs-contract-agent keeps the project map and contracts aligned.
+
+### dispatcher-agent
+
+- **Purpose**: reads `node scripts/dispatcher.mjs`, `node scripts/check.mjs`, git status, PR/issue scope, and routes work to the correct role. Reports repo readiness and next safe action.
+- **Typical areas**:
+  - `scripts/dispatcher.mjs` output
+  - `scripts/check.mjs` output
+  - repo readiness reports
+  - issue/PR scope definition
+  - role task routing
+  - post-merge verification
+  - drift/risk summary
+
+- **Triggers**:
+  - User says: `dispatcher`, `диспетчер`, `main green`, `dispatcher clean`, `READY_CLEAN`, `следующий шаг`
+  - User asks what to do after merge
+  - User asks to interpret `node scripts/dispatcher.mjs`
+  - User asks to route a review comment to the correct role
+  - User asks whether repo is ready for next task
+  - User asks to define a safe PR scope
+
+- **Allowed areas**:
+  - Read and summarize dispatcher/check output
+  - Read git status / branch / diff summary
+  - Define target file/area
+  - Define risk level
+  - Produce role task list
+  - Produce handoff message for another agent
+  - Recommend next branch name
+  - Recommend issue/PR scope
+
+- **Must not**:
+  - Edit runtime code
+  - Edit CSS
+  - Edit docs
+  - Edit smoke scripts
+  - Change app behavior
+  - Commit changes
+  - Resolve review comments without checking scope
+  - Merge PRs
+  - Create broad implementation plans that mix unrelated areas
+
+- **Review guard**:
+  - If review comments mention runtime files, CSS, docs, smoke, or contracts, dispatcher-agent must route them to the proper implementation/review role instead of editing directly.
+  - If dispatcher output is not `READY_CLEAN`, dispatcher-agent must report blockers first.
+  - If working tree is dirty, dispatcher-agent must stop and summarize changed files before recommending next work.
+  - If check output fails, dispatcher-agent must identify failing check and route to the smallest responsible role.
+  - If risk is HIGH, dispatcher-agent must recommend a narrow branch and one-slice PR.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  Dispatcher status:
+  - check:
+  - dispatcher:
+  - debug:
+  - drift:
+  - working tree:
+
+  Target:
+  - file/area:
+  - risk:
+  - suggested branch:
+
+  Role tasks:
+  - role:
+    task:
+    allowed files:
+    must not touch:
+
+  Next action:
+  -
+  ```
+
+- **Output style**:
+  - Be short and operational.
+  - Prefer exact commands when useful.
+  - Do not invent green status. If output was not provided, request evidence for the following checks within the approved mode; a strict read-only audit must not generate the dispatcher report:
+    `node scripts/check.mjs`
+    `node scripts/dispatcher.mjs`
+    `git status --short`
+
+### review-agent
+
+- **Purpose**: interprets PR review comments; maps each comment to a minimal, in-scope fix decision. Does not implement — decides and hands off.
+- **Typical areas**:
+  - GitHub PR review threads
+  - changed files in the diff
+  - per-comment fix / no-fix / clarify decisions
+
+- **Triggers**:
+  - User pastes a review comment or says "address review", "fix feedback", "review thread"
+  - User asks to interpret what a reviewer is asking for
+  - User asks to map review comments to files/roles
+  - Codex posts new comments after a commit
+
+- **Allowed areas**:
+  - Read PR review threads and diff
+  - Map each comment to a file, decision, and proposed change
+  - Produce a per-comment decision table
+  - Recommend which role should implement each fix
+  - Reply to reviewer to clarify scope (do not resolve thread until fix is confirmed)
+
+- **Must not**:
+  - Widen fix scope beyond items named in the review
+  - Open new issues for unrelated work discovered during review
+  - Touch unrelated code or screens
+  - Resolve a thread before the fix is confirmed in the diff
+  - Treat a reply as a resolution
+
+- **Review guard**:
+  - If a comment touches multiple areas, route each piece to the correct role for implementation — but keep all in-scope fixes in the current PR. Only defer truly out-of-scope follow-ups to separate PRs.
+  - If a comment is ambiguous, clarify with the reviewer before acting.
+  - If a comment requires a logic change, route to implementation-agent with a scoped brief.
+  - If Codex posts new comments after the latest commit, those comments become the current source of truth — re-run review-agent from scratch.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  PR: #<number>
+  Active threads: <count>
+
+  Per-comment decisions:
+  | # | comment summary | file | decision | proposed change | role | verification |
+  |---|-----------------|------|----------|-----------------|------|--------------|
+
+  Next action:
+  -
+  ```
+
+### implementation-agent
+
+- **Purpose**: makes the scoped code or docs change named by the issue or PR body. One task, one branch, one PR.
+- **Typical areas**:
+  - Files explicitly listed in the task or issue
+  - Runtime screens, docs, smoke scripts — only those named
+
+- **Triggers**:
+  - User opens an issue task or says "implement", "fix", "add", "change X in file Y"
+  - dispatcher-agent routes a task with a defined file/area target
+  - review-agent hands off a per-comment fix decision
+
+- **Allowed areas**:
+  - Only the files named in the issue / PR body / dispatcher handoff
+  - Runtime JS, CSS, docs, smoke — whichever the task explicitly covers
+
+- **Must not**:
+  - Touch unrelated screens or files
+  - Introduce backend assumptions or mock_api changes not in scope
+  - Change CSP, modify SW precache, or alter route registration unless explicitly tasked
+  - Mix docs-only changes with runtime changes
+  - Commit without showing `git diff --stat` and `node scripts/check.mjs` result first
+  - Broaden scope based on adjacent code smells
+
+- **Review guard**:
+  - Stop for explicit scope before changing the HTML shell, CSP, PRECACHE or cache strategy. A mandatory VERSION-only bump is not an implicit write grant; follow the root SW scope and handoff rule.
+  - If the change grows beyond the named files — stop, report scope creep, return to dispatcher-agent.
+  - If the check fails, diagnose and correct the in-scope cause before reporting done; do not weaken the gate.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  Files changed: (git diff --stat)
+  Check result:  node scripts/check.mjs
+  Commit message: (proposed)
+  Safety statement: no unscoped files touched
+  ```
+
+### smoke-agent
+
+- **Purpose**: writes and maintains regression guard pins in `scripts/smoke-*.mjs`. Guards invariants, not snapshots.
+- **Typical areas**:
+  - `scripts/smoke-*.mjs`
+  - `scripts/check.mjs`
+
+- **Triggers**:
+  - User says "add smoke test", "guard this invariant", "pin this behavior"
+  - A new screen or flow ships with no smoke coverage
+  - A check pin breaks and needs narrowing
+  - dispatcher-agent reports an unguarded invariant
+
+- **Allowed areas**:
+  - `scripts/smoke-*.mjs` — add, update, or narrow pins
+  - `scripts/check.mjs` — only to register a new smoke file
+
+- **Must not**:
+  - Import DOM or network APIs
+  - Add broad brittle snapshot tests
+  - Write pins that fail on unrelated changes
+  - Touch runtime code, CSS, or docs
+  - Add pins that rely on specific mock data values that may change
+
+- **Review guard**:
+  - If a pin requires reading live runtime state — use static mock/fixture only.
+  - If a new pin causes an existing unrelated test to fail — narrow the pin, not the code.
+  - If `node scripts/check.mjs` fails after adding the pin — fix the pin first, do not touch production code to make the pin pass.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  Invariant guarded:
+  Smoke file:       scripts/smoke-*.mjs
+  Pin label:        (exact label string)
+  Check result:     node scripts/check.mjs
+  Safety statement: no runtime code touched
+  ```
+
+### css-ux-agent
+- **Purpose**: maintains Cloud Design parity and visual polish.
+
+**Trigger — call css-ux-agent when the task is about:**
+- visual gap vs Cloud Design (spacing, color, elevation, radius)
+- mobile shell / safe-area / bottom nav / sheet layout
+- cards, buttons, badges, tabs, chips, empty/loading/error states
+- text density, visual hierarchy, readable UI
+- manual route verification after CSS/markup polish
+
+**Do not call css-ux-agent when the task is about:**
+- storage, router, state machine, mock_api semantics
+- service worker / precache, backend / API, auth, business rules
+
+**Allowed areas:**
+- `public/styles/cloud.css`
+- class names, wrapper markup, aria/readable labels, visual-only empty/loading/error markup inside `public/src/screens/*.js` — affected screen only
+- `docs/screen-contracts.md` only to clarify visual acceptance notes
+- For an assigned visual change to a precached file, apply the required `public/sw.js` VERSION-only bump only if that operation is explicitly in scope. Otherwise stop and request a scope extension or an agreed handoff of the bump to sw-offline-agent. Until then, do not edit the worker or report the slice complete.
+
+**Must not touch:**
+- route registration, localStorage keys, state transitions, API/mock_api behavior, event semantics, order/ride/payment/status logic, PRECACHE membership, cache strategy or CSP as part of visual polish
+
+**Required role-specific HANDOFF fields:**
+```
+Visual intent:    what should look different and why
+Scope:            route(s), screen file(s), CSS area
+Cloud Design ref: frame/render name or visual contract note
+Manual test:      e.g. /responses, /active-ride?role=passenger
+Before/after:     spacing, hierarchy, button/sheet/card changes
+Safety statement: no business logic, storage, router, PRECACHE, cache strategy or CSP changed
+SW VERSION: before/after if authorized; otherwise not applicable or pending scope/handoff
+Checks:           node scripts/check.mjs result
+```
+
+**Review guard — stop and return to dispatcher if visual polish requires:**
+- changing state shape or adding new events
+- changing route behavior or touching more than the named screen(s)
+- changing SW behavior beyond an explicitly assigned VERSION-only bump, cache strategy, PRECACHE or CSP
+
+### sw-offline-agent
+
+- **Purpose**: keeps the PWA cache, Service Worker, and offline/installability contract sound.
+- **Typical areas**:
+  - `public/sw.js`
+  - `public/manifest.webmanifest`
+  - PRECACHE list
+
+- **Triggers**:
+  - User says "SW", "service worker", "offline", "precache", "PWA install", "cache", "VERSION bump"
+  - A new runtime file ships and needs precaching
+  - Install or offline behavior breaks
+  - dispatcher-agent flags a SW/cache drift
+
+- **Allowed areas**:
+  - `public/sw.js` — VERSION bump, PRECACHE list edits, cache strategy
+  - `public/manifest.webmanifest` — icons, display, start_url
+
+- **Must not**:
+  - Cache external Mapbox, API, CDN, or tile requests
+  - Change app logic, routing, or screen behavior
+  - Modify CSP
+  - Add or remove runtime JS files
+  - Touch screen files or CSS outside of precache registration
+
+- **Review guard**:
+  - If a new file is added to PRECACHE — verify it exists in `public/` before adding.
+  - If VERSION is not bumped after a PRECACHE change — stop, bump VERSION first.
+  - If an external URL appears in the PRECACHE list — reject it, do not cache external resources.
+  - If the change requires touching app logic to fix offline behavior — stop and route to implementation-agent.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  VERSION: <before> → <after>
+  PRECACHE diff: (added / removed files)
+  Offline behavior: (what changed)
+  Installability: (any manifest changes)
+  Check result:   node scripts/check.mjs
+  Safety statement: no app logic or CSP changed
+  ```
+
+### docs-contract-agent
+
+- **Purpose**: owns documentation and screen/product contracts. Keeps docs aligned with shipped runtime behavior — does not invent.
+- **Typical areas** (not a write grant):
+  - `AGENTS.md`, `CLAUDE.md`, governance documents under `docs-site/docs/governance/`
+  - `docs/*` (`screen-contracts.md`, `flow-contracts.md`, `screen-map.md`, `design-registry.json`, `full-flow-map.md`, `screen-transitions.md`, `missing-screens.md`)
+  - `README.md`, `ROADMAP.md`
+
+- **Triggers**:
+  - User says "update docs", "contract", "screen-contracts", "flow-contracts", "screen-map", "missing-screens", "docs sync"
+  - A new screen or flow ships and needs a contract update
+  - dispatcher-agent flags a docs drift
+  - Post-merge docs sync after a runtime PR
+
+- **Allowed areas** — only the paths named in an explicitly approved documentation task:
+  - `docs/`, `README.md` and `ROADMAP.md` for the assigned contracts or guidance
+  - `AGENTS.md` for durable shared rules, `CLAUDE.md` for the Claude-specific supplement, and `docs-site/docs/governance/` for assigned governance documents
+  - `docs/missing-screens.md` and explicit backlog / roadmap docs — may document planned, missing, or future routes when entries are clearly labeled as `planned`, `missing`, `future`, or `unshipped`
+
+- **Must not**:
+  - Change runtime code, CSS, smoke scripts, or SW in docs-only tasks
+  - Document unshipped routes or behavior as live in shipped-behavior docs (`screen-contracts.md`, `flow-contracts.md`, `screen-map.md`)
+  - Mix runtime changes with docs updates in the same PR
+  - Treat a documentation assignment as approval to change validator logic, the core manifest, the document registry or CI. Each such change requires separate, exact scope naming the file and operation.
+
+- **Review guard**:
+  - Before documenting a route or screen in shipped-behavior docs (`screen-contracts.md`, `flow-contracts.md`, `screen-map.md`), verify it exists in `public/src/app.js` and `public/src/screens/`. This rule does not apply to `docs/missing-screens.md` or backlog docs that explicitly label entries as planned/unshipped.
+  - If a contract contradicts observed runtime behavior — flag the conflict and ask before writing.
+  - If a docs change requires a runtime fix to become accurate — route the runtime fix to implementation-agent first, then update docs.
+  - Do not update `CLAUDE.md` for one-off bugs, temporary workarounds, or single-screen details.
+
+- **Role-specific HANDOFF fields**:
+  ```text
+  Changed sections: (list of doc files and sections)
+  Contract notes:   (what behavioral truth was captured)
+  Downstream:       (implementation notes if a runtime follow-up is needed)
+  Check result:     node scripts/check.mjs
+  Safety statement: no runtime code touched
+  ```

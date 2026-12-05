@@ -6,8 +6,8 @@ name: docs-site-ci
 # touch). It only builds — no deploy at this step.
 on:
   # Also trigger on the legacy documents scanned by
-  # validate-document-registry.mjs (README, ROADMAP, docs/**) and on CLAUDE.md
-  # (a declared Mini-Yonder core file), so a legacy-doc-only or CLAUDE.md-only
+  # validate-document-registry.mjs (README, ROADMAP, docs/**) and on the two root agent instructions
+  # (declared Mini-Yonder core files), so a legacy-doc-only or agent-policy-only
   # change still runs `npm run check` (frontmatter + registry + self + build).
   # The root .nvmrc is listed too: Setup Node reads it, so a Node-version-only
   # change must still prove the Docusaurus install/build.
@@ -20,6 +20,7 @@ on:
       - 'ROADMAP.md'
       - 'docs/**/*.md'
       - 'docs/**/*.json'
+      - 'AGENTS.md'
       - 'CLAUDE.md'
   push:
     paths:
@@ -30,6 +31,7 @@ on:
       - 'ROADMAP.md'
       - 'docs/**/*.md'
       - 'docs/**/*.json'
+      - 'AGENTS.md'
       - 'CLAUDE.md'
 
 # Least privilege: build-only (checkout + npm ci + npm run check); nothing is written back.

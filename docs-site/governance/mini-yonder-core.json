@@ -194,7 +194,7 @@
         "node scripts/check.mjs",
         "node scripts/dispatcher.mjs"
       ],
-      "reason": "Repo policy, including the Mini-Yonder documentation governance rules Claude Code must follow."
+      "reason": "Claude Code supplement, including the scoped DesignSync and design handoff rules; inherits the universal AGENTS.md policy."
     },
     {
       "id": "BD-MY-CORE-017",
@@ -234,6 +234,42 @@
         "npm run check"
       ],
       "reason": "Docs-site navigation validator. Locks the repository file inventory page into the sidebar + index and guards against dangling/template sidebar entries. Validator changes require negative tests."
+    },
+    {
+      "id": "BD-MY-CORE-020",
+      "path": "AGENTS.md",
+      "kind": "policy",
+      "area": "mini-yonder",
+      "criticality": "high",
+      "requires": [
+        "npm run validate:frontmatter",
+        "npm run validate:registry",
+        "npm run validate:self",
+        "npm run validate:nav",
+        "npm run check",
+        "npm run build",
+        "node scripts/check.mjs",
+        "node scripts/dispatcher.mjs"
+      ],
+      "reason": "Binding cross-agent authority, owner approvals, scoped operation and shared review gates."
+    },
+    {
+      "id": "BD-MY-CORE-021",
+      "path": "docs-site/docs/governance/agent-reference.md",
+      "kind": "governance-doc",
+      "area": "mini-yonder",
+      "criticality": "high",
+      "requires": [
+        "npm run validate:frontmatter",
+        "npm run validate:registry",
+        "npm run validate:self",
+        "npm run validate:nav",
+        "npm run check",
+        "npm run build",
+        "node scripts/check.mjs",
+        "node scripts/dispatcher.mjs"
+      ],
+      "reason": "Versioned screen invariants, verification requirements and operating limits of each agent role."
     }
   ],
   "generatedPaths": [
