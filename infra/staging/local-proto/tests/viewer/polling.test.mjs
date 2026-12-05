@@ -10,12 +10,12 @@ function fresh(changes = {}) {
 }
 
 function harness(t) {
-  let ms = 0, id = 0, outstanding = 0, peak = 0;
+  let ms = 0, wallOffset = 0, id = 0, outstanding = 0, peak = 0;
   let timer = null;
   let view, notice;
   const calls = [];
   const control = createPolling({
-    clock: { now: () => START + ms, mono: () => ms },
+    clock: { now: () => START + ms + wallOffset, mono: () => ms },
     setTimer(fn, delay) {
       assert.equal(timer, null, 'second parallel timer');
       timer = { id: ++id, at: ms + delay, fn };
@@ -51,6 +51,7 @@ function harness(t) {
       }
       ms = end;
     },
+    correctWall(delta) { wallOffset += delta; },
     suspendEventLoop(delta) { ms += delta; }, // elapsed, but no timer callbacks dispatched
     async resolve(index, value) { calls[index].resolve(value); await flush(); },
     async reject(index) { calls[index].reject(new Error('synthetic read failure')); await flush(); },
@@ -175,4 +176,43 @@ test('O2 | source invalidation, old responses, source restart and same-key confl
   assert.equal(h.view().serviceStatus, 'DEGRADED');
   await manual(fresh({ sourceInstance: 2, serviceStatus: 'HEALTHY' }));
   assert.equal(h.view().freshness, 'UNKNOWN');
+});
+
+test('I1B-QA-01B | deferred GET crosses TTL while browser wall advances only one second', async t => {
+  const h = harness(t);
+  h.correctWall(57_000);
+  h.setVisible(true);
+  h.advance(4000);
+  h.correctWall(-3000);
+  await h.resolve(0, fresh({ age: 57_000 }));
+  const { age, freshness, serviceStatus, lastKnownStatus } = h.view();
+  t.diagnostic(JSON.stringify({ wireAge: 57_000, elapsed: 4000, wallAdvance: 1000, age, freshness, serviceStatus }));
+  assert.equal(h.calls[0].signal.aborted, false, 'completed before the 5 s timeout');
+  assert.deepEqual([age, freshness, serviceStatus, lastKnownStatus], [61_000, 'STALE', 'UNKNOWN', 'HEALTHY']);
+  assert.equal(h.calls.length, 1);
+});
+
+test('I1B-QA-01B | a slow read of a recent observation remains FRESH and expires on its adjusted deadline', async t => {
+  const h = harness(t);
+  h.setVisible(true);
+  h.advance(2000);
+  // Publisher observed near the END of this request. Full elapsed is a
+  // conservative display allowance, not a measured 2 s one-way delay.
+  await h.resolve(0, fresh({ observedAt: new Date(START + 2000).toISOString() }));
+  assert.deepEqual([h.view().age, h.view().freshness], [2000, 'FRESH']);
+  h.advance(POLL_MS - 2000);
+  await h.resolve(1, fresh({ observedAt: new Date(START + 2000).toISOString(), age: POLL_MS - 2000 }));
+  h.advance(TTL_MS - POLL_MS);
+  assert.deepEqual([h.view().age, h.view().freshness, h.view().serviceStatus], [TTL_MS, 'STALE', 'UNKNOWN']);
+  await h.resolve(2, fresh({ observedAt: new Date(START + 2000).toISOString(), age: TTL_MS - 2000 }));
+  assert.equal(h.view().freshness, 'STALE');
+});
+
+test('I1B-QA-01B | an unmeasurable request interval cannot certify HEALTHY', async t => {
+  const h = harness(t);
+  h.setVisible(true);
+  h.suspendEventLoop(-1); // invalid monotonic adapter; UTC and wire envelope remain plausible
+  h.correctWall(1);
+  await h.resolve(0, fresh());
+  assert.deepEqual([h.view().freshness, h.view().serviceStatus], ['UNKNOWN', 'UNKNOWN']);
 });

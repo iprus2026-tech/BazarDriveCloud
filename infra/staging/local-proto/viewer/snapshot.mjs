@@ -53,8 +53,8 @@ export class SnapshotRegister {
   #sample = null;
   #latestTime = -Infinity;
   #faultTime = -Infinity;
-  #baseAge = 0;
-  #received = 0;
+  // Earliest monotonic instant attributed to #latestTime; survives invalidation.
+  #observedMono = Infinity;
   #now;
   #mono;
 
@@ -70,7 +70,10 @@ export class SnapshotRegister {
 
   invalidate() {
     this.#sample = null;
-    this.#faultTime = Math.max(this.#faultTime, this.#now());
+    const wall = this.#now();
+    const priorCut = this.#latestTime + this.#elapsedAge();
+    this.#faultTime = Math.max(this.#faultTime, Number.isFinite(wall) ? wall : -Infinity,
+      Number.isFinite(priorCut) ? priorCut : this.#latestTime);
     return false;
   }
 
@@ -78,34 +81,37 @@ export class SnapshotRegister {
     return unknown(this.#key);
   }
 
-  #age() {
-    return Math.min(Number.MAX_SAFE_INTEGER, this.#baseAge + Math.max(0, Math.floor(this.#mono() - this.#received)));
+  #elapsedAge() {
+    return this.#mono() - this.#observedMono;
   }
 
-  #accept(value, status, ageFloor) {
-    const time = instant(value.observedAt, this.#now());
-    if (!versioned(value) || !Number.isFinite(time) || !releases.has(value.releaseRef)
+  #accept(value, status, ageFloor, receivedMono = this.#mono()) {
+    const wall = this.#now();
+    const time = instant(value.observedAt, wall);
+    if (!Number.isFinite(wall) || !Number.isFinite(receivedMono) || !versioned(value)
+        || !Number.isFinite(time) || !releases.has(value.releaseRef)
         || !(statuses.has(status) || (status === null && value.releaseRef === null))) return this.invalidate();
 
     const order = this.#order(value);
     if (order < 0) return null; // superseded, not a fault in the newer observation
-    let age = Math.max(ageFloor, this.#now() - time);
     if (order === 0) {
       // Neither a replay nor a conflicting duplicate may revive a consumed key.
       if (!this.#sample) return false;
       if (this.#sample.observedAt !== value.observedAt || this.#sample.serviceStatus !== status
           || this.#sample.releaseRef !== value.releaseRef) return this.invalidate();
-      age = Math.max(age, this.#age());
     }
 
     this.#key = { sourceInstance: value.sourceInstance, generation: value.generation };
     this.#sample = null;
     if (time < this.#latestTime || time <= this.#faultTime) return false;
+    // Only the advance of observedAt can move the previous observation forward,
+    // even across epochs or a timestamped invalidation. Do not round a replay.
+    const inherited = this.#observedMono + (time - this.#latestTime);
+    const fromReceipt = receivedMono - Math.max(ageFloor, wall - time);
+    this.#observedMono = Math.min(inherited, fromReceipt);
     this.#latestTime = time;
     if (status !== null) {
       this.#sample = { observedAt: value.observedAt, serviceStatus: status, releaseRef: value.releaseRef };
-      this.#baseAge = age;
-      this.#received = this.#mono();
     }
     return true;
   }
@@ -115,8 +121,10 @@ export class SnapshotRegister {
     return this.#accept(frame, frame.serviceStatus, 0);
   }
 
-  receive(view) {
-    if (!header(view, viewKeys)) return this.invalidate();
+  receive(view, requestStarted) {
+    const received = this.#mono();
+    const elapsed = requestStarted === undefined ? 0 : received - requestStarted;
+    if (!header(view, viewKeys) || !Number.isFinite(elapsed) || elapsed < 0) return this.invalidate();
     if (view.freshness === 'UNKNOWN') {
       if (view.serviceStatus !== 'UNKNOWN' || view.lastKnownStatus !== null || view.age !== null
           || view.observedAt !== null || view.releaseRef !== null) return this.invalidate();
@@ -136,12 +144,16 @@ export class SnapshotRegister {
     if (!fresh && (view.freshness !== 'STALE' || view.serviceStatus !== 'UNKNOWN')) return this.invalidate();
     const reported = fresh ? view.serviceStatus : view.lastKnownStatus;
     if (!statuses.has(reported)) return this.invalidate();
-    return this.#accept(view, reported, view.age);
+    // Validate the wire fields above BEFORE applying the conservative transit budget.
+    const budgetedAge = Math.min(Number.MAX_SAFE_INTEGER, view.age + Math.ceil(elapsed));
+    return this.#accept(view, reported, budgetedAge, received);
   }
 
   read() {
     if (!this.#sample) return this.unavailable();
-    const age = this.#age();
+    const elapsed = this.#elapsedAge();
+    if (!Number.isFinite(elapsed) || elapsed < 0) return this.unavailable();
+    const age = Math.min(Number.MAX_SAFE_INTEGER, Math.floor(elapsed));
     const fresh = age < TTL_MS;
     return {
       schemaVersion: 1, source: SOURCE, ...this.#key, observedAt: this.#sample.observedAt,

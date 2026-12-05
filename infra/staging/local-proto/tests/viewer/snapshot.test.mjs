@@ -190,3 +190,65 @@ test('strict HTTP projection: malformed freshness/status/time or canary never pa
   assert.equal(client.receive(fresh), true);
   assert.equal(client.read().freshness, 'STALE'); // same generation cannot rejuvenate
 });
+
+test('I1B-QA-01A | restart and timestamped invalidation retain elapsed age; newer observation recovers', () => {
+  const r = rig();
+  r.setWall(START + 59_000);
+  r.write(observation());
+  r.advance(2000);
+  r.setWall(START + 1000);
+  r.write(observation({ sourceInstance: 2 }));
+  assert.deepEqual([r.read().age, r.read().freshness, r.read().serviceStatus], [61_000, 'STALE', 'UNKNOWN']);
+  const slightlyLater = new Date(START + 500).toISOString();
+  r.write(observation({ sourceInstance: 2, generation: 2, observedAt: slightlyLater, serviceStatus: null, releaseRef: null }));
+  assertUnknown(r.read());
+  r.advance(250);
+  r.write(observation({ sourceInstance: 2, generation: 3, observedAt: slightlyLater }));
+  assert.deepEqual([r.read().age, r.read().lastKnownStatus, r.read().serviceStatus], [60_750, 'HEALTHY', 'UNKNOWN']);
+  r.setWall(START + 61_250);
+  r.write(observation({ sourceInstance: 2, generation: 4, observedAt: new Date(START + 61_250).toISOString() }));
+  assert.deepEqual([r.read().age, r.read().freshness, r.read().serviceStatus], [0, 'FRESH', 'HEALTHY']);
+});
+
+test('I1B-QA-01A | browser UNKNOWN projection does not erase the age fence', () => {
+  const r = rig();
+  const client = new SnapshotRegister(r.clock);
+  r.setWall(START + 59_000);
+  r.write(observation());
+  client.receive(r.read());
+  r.advance(2000);
+  const old = client.read();
+  assert.equal(old.age, 61_000);
+  client.receive({ ...client.unavailable(), generation: 2 });
+  assertUnknown(client.read());
+  r.setWall(START + 1000);
+  client.receive({ ...old, generation: 3, age: 1000, freshness: 'FRESH', serviceStatus: 'HEALTHY', lastKnownStatus: null });
+  assert.deepEqual([client.read().age, client.read().freshness, client.read().serviceStatus], [61_000, 'STALE', 'UNKNOWN']);
+});
+
+test('I1B-QA-01A | an unversioned fault during rollback fences a delayed pre-fault capture', () => {
+  const r = rig();
+  r.setWall(START + 59_000);
+  r.write(observation());
+  r.advance(2000);
+  r.setWall(START + 1000);
+  r.input.write('{\n');
+  r.advance(1);
+  r.write(observation({ generation: 2, observedAt: new Date(START + 1001).toISOString() }));
+  assertUnknown(r.read());
+  r.setWall(START + 61_001);
+  r.write(observation({ generation: 3, observedAt: new Date(START + 61_001).toISOString() }));
+  assert.deepEqual([r.read().age, r.read().serviceStatus], [0, 'HEALTHY']);
+});
+
+test('I1B-QA-01A | fractional monotonic intervals survive repeated immutable replays', () => {
+  const r = rig();
+  r.setWall(START + TTL_MS - 1);
+  r.write(observation());
+  for (let i = 0; i < 4; i++) {
+    r.advance(0.25);
+    r.setWall(START + 1000);
+    r.write(observation());
+  }
+  assert.deepEqual([r.read().age, r.read().freshness, r.read().serviceStatus], [TTL_MS, 'STALE', 'UNKNOWN']);
+});

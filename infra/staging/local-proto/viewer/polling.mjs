@@ -52,7 +52,8 @@ export function createPolling({ load, render, clock = {}, setTimer = setTimeout,
 
   async function request() {
     if (!visible || active) return;
-    const call = { controller: new AbortController(), deadline: mono() + TIMEOUT_MS, discarded: false };
+    const started = mono();
+    const call = { controller: new AbortController(), deadline: started + TIMEOUT_MS, discarded: false };
     active = call;
     displayAndSchedule();
     try {
@@ -60,7 +61,7 @@ export function createPolling({ load, render, clock = {}, setTimer = setTimeout,
       if (!call.discarded && visible) {
         if (mono() >= call.deadline) cancel('timeout');
         else {
-          const accepted = local.receive(value);
+          const accepted = local.receive(value, started);
           // An older reply neither displaces a newer display nor reconfirms
           // health after a failed read. Only its original age keeps running.
           if (accepted !== null) notice = accepted ? null : 'invalid';

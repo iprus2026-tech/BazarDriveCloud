@@ -27,9 +27,9 @@ function get(port, path, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-async function setup(t) {
+async function setup(t, clock = { now: () => START, mono: () => 0 }) {
   const input = new PassThrough();
-  const server = await listenViewer(input, { now: () => START, mono: () => 0 });
+  const server = await listenViewer(input, clock);
   const { address, port } = server.address();
   assert.equal(address, '127.0.0.1');
   t.after(async () => {
@@ -188,4 +188,26 @@ test('CLI | actual fixture publisher -> permission-limited viewer; EOF/cleanup; 
   await children[0].closed;
   assert.deepEqual(lines, [address], 'HTTP and source input are not logged');
   t.diagnostic('canonical CLI: no fs-write or child-process grant; two owned processes reaped in teardown');
+});
+
+test('I1B-QA-01A | real GET does not rejuvenate an unchanged observedAt on a higher generation', async t => {
+  let wall = START + 59_000, mono = 0;
+  const { port, input } = await setup(t, { now: () => wall, mono: () => mono });
+  async function read() {
+    const response = await get(port, '/api/snapshot');
+    assert.equal(response.status, 200);
+    const v = JSON.parse(response.body);
+    const state = [v.generation, v.age, v.freshness, v.serviceStatus];
+    t.diagnostic(JSON.stringify({ wallOffset: wall - START, mono, state }));
+    return state;
+  }
+  input.write(JSON.stringify(observation()) + '\n');
+  assert.deepEqual(await read(), [1, 59_000, 'FRESH', 'HEALTHY']);
+  wall += 2000;
+  mono += 2000;
+  assert.deepEqual(await read(), [1, 61_000, 'STALE', 'UNKNOWN']);
+  wall = START + 1000;
+  assert.deepEqual(await read(), [1, 61_000, 'STALE', 'UNKNOWN']);
+  input.write(JSON.stringify(observation({ generation: 2 })) + '\n');
+  assert.deepEqual(await read(), [2, 61_000, 'STALE', 'UNKNOWN']);
 });
