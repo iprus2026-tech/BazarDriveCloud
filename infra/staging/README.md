@@ -1,9 +1,18 @@
 # Staging infrastructure contract
 
-This directory is reserved for a future, reviewed OpenTofu implementation of
-Issue #823. The current package, BD-BACKEND-DEPLOY-02A, is documentation only:
-there are no `.tf`/`.tofu` files, credentials, state files, plans, resources,
-deployment commands or migration commands here.
+This directory separates two documentation scopes:
+
+- [Local rehearsal hosting contract](local-proto/hosting/contracts/README.md):
+  `local-proto/` specifies the local release boundary. It is not cloud IaC,
+  an installed environment or authorization to deploy.
+- **Future Yandex Cloud IaC**: the provider scope remains reserved for reviewed
+  OpenTofu under [Issue #823](https://github.com/iprus2026-tech/BazarDriveCloud/issues/823).
+  Its execution gates below are independent: a local rehearsal, static QA or
+  acceptance of the local contract does not satisfy them.
+
+BD-BACKEND-DEPLOY-02A remains documentation only. There are no `.tf`/`.tofu`
+files, credentials, state files, plans, resources, deployment commands or
+migration commands here.
 
 The active post-v0.4.0 provider direction is **Yandex Cloud in `ru-central1`**.
 The earlier Google Cloud proposal is historical and superseded by
