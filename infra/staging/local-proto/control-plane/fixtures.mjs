@@ -6,18 +6,37 @@ export const BROWSER = 'SYNTHETIC_BROWSER';
 export const NATIVE = 'SYNTHETIC_NATIVE';
 const roles = new Set(['OPERATOR', 'VIEWER', 'CONSUMER', 'REVIEWER', 'DEVELOPER', 'DSH', 'CODEX', 'OLLAMA', 'MAESTRO', 'VC']);
 
-export function fixtureTime(clock) {
-  let lastWall = clock.now(), lastMono = clock.mono(), upper = lastWall;
-  let trusted = true;
-  return () => {
-    const wall = clock.now(), mono = clock.mono();
-    const predicted = upper + (mono - lastMono);
+export function fixtureTime(clock, anchor = {}) {
+  let untrusted = false;
+  const listeners = [];
+  function fault() {
+    if (!untrusted) {
+      untrusted = true; // cancellation may re-enter a guard; never read the failed clock again
+      for (const cancel of listeners) cancel();
+    }
+    return null;
+  }
+  function read() {
+    if (untrusted) return null;
+    let wall, mono;
+    try { wall = clock.now(); mono = clock.mono(); } catch { return fault(); }
     if (!Number.isSafeInteger(wall) || wall < Date.UTC(2000, 0, 1) || wall >= Date.UTC(2100, 0, 1) - 900_000
-        || !Number.isFinite(mono) || mono < lastMono || wall < lastWall || Math.abs(wall - predicted) > 1000) trusted = false;
-    upper = Math.max(wall, predicted);
-    lastWall = wall;
-    lastMono = mono;
-    return trusted && Number.isFinite(upper) ? Math.ceil(upper) : null;
+        || !Number.isFinite(mono) || mono < 0) return fault();
+    const previous = anchor.last;
+    const predicted = previous ? previous.upper + (mono - previous.mono) : wall;
+    if (previous && (mono < previous.mono || wall < previous.wall || Math.abs(wall - predicted) > 1000)) return fault();
+    const upper = Math.max(wall, predicted);
+    anchor.last = { wall, mono, upper };
+    return { time: Math.ceil(upper), mono };
+  }
+  if (!read() || !read()) throw new Error('TIME_UNTRUSTED');
+  return {
+    read, get untrusted() { return untrusted; }, onFault(cancel) { listeners.push(cancel); },
+    setTimer: (fn, delay) => clock.setTimer(fn, delay), clearTimer: id => clock.clearTimer(id),
+    forRestart() {
+      // Check the same source against the last trusted pair, without clearing this latch.
+      try { return fixtureTime(clock, anchor); } catch (err) { fault(); throw err; }
+    },
   };
 }
 
@@ -26,7 +45,7 @@ function ttl(value, limit) {
   return value;
 }
 
-export function makeAuthority(realmId, initial, now, versionFixture = { versionRef: randomUUID(), markerId: randomUUID() }) {
+export function makeAuthority(realmId, initial, clock, versionFixture = { versionRef: randomUUID(), markerId: randomUUID() }) {
   const instance = randomUUID();
   let state = snapshot(initial), policy = 1, closed = false, notify = () => {};
   const sessions = new Map(), proofs = new Map(), permits = new Map(), byRef = new Map();
@@ -35,6 +54,7 @@ export function makeAuthority(realmId, initial, now, versionFixture = { versionR
   if (!exact(versionFixture, ['versionRef', 'markerId']) || !isId(versionRef) || !isId(markerId)) throw new Error('Invalid inert version fixture');
   const assignedVersion = 'inert-' + markerId;
   let assignedConsumer = null;
+  const now = () => closed ? null : (clock.read()?.time ?? null);
   function requireTime() {
     const time = now();
     if (closed || time === null) throw new Error('Fixture authority unavailable');
@@ -51,6 +71,7 @@ export function makeAuthority(realmId, initial, now, versionFixture = { versionR
     return peer;
   }
   function identity(peer, channel) {
+    if (closed || clock.untrusted) return undefined;
     const s = sessions.get(peer);
     return s?.channel === channel && s.peerConfirmed ? s : undefined;
   }
@@ -94,9 +115,11 @@ export function makeAuthority(realmId, initial, now, versionFixture = { versionR
     return token;
   }
   function transport(channel, peer, token, req) {
+    const time = now();
+    if (clock.untrusted) return { reason: 'TIME_UNTRUSTED' };
     if (req.previewInstanceId !== instance || closed) return { reason: 'EXPIRED' };
     if (req.realmId !== realmId) return { reason: 'OUT_OF_SCOPE' };
-    const s = identity(peer, channel), time = now(), reason = sessionReason(s, time);
+    const s = identity(peer, channel), reason = sessionReason(s, time);
     if (reason) return { reason };
     const digest = previewDigest(req, peer.principalId, peer.trustedSessionRef);
     const p = proofs.get(token);
@@ -109,15 +132,16 @@ export function makeAuthority(realmId, initial, now, versionFixture = { versionR
     return { peer, session: s, req, digest };
   }
 
-  function check(call) {
+  function check(call, time = now()) {
+    if (clock.untrusted) return { reason: 'TIME_UNTRUSTED' };
     const { session, req, peer, digest } = call;
-    const time = now(), reason = sessionReason(session, time);
-    if (reason) return { reason };
     const b = permits.get(req.fixturePermitRef);
+    const expires = Math.min(b?.expires ?? Infinity, session?.expires ?? Infinity, session?.idleUntil ?? Infinity);
+    const reason = sessionReason(session, time);
+    if (reason) return { reason, expires };
     if (!b || b.peer !== peer || b.digest !== digest || req.policyVersion !== policy) return { reason: 'OUT_OF_SCOPE' };
     if (b.revoked) return { reason: 'REVOKED' };
-    const expires = Math.min(b.expires, session.expires, session.idleUntil);
-    if (time >= expires) return { reason: 'EXPIRED' };
+    if (time >= expires) return { reason: 'EXPIRED', expires };
     if (req.expectedGeneration !== state.generation || req.resourceInstance !== state.resourceInstance) {
       return { reason: 'GENERATION_MISMATCH' };
     }
@@ -126,10 +150,12 @@ export function makeAuthority(realmId, initial, now, versionFixture = { versionR
   const admin = Object.freeze({
     enroll, authorize,
     revoke(ref) {
+      requireTime();
       const b = byRef.get(ref);
       if (b) { b.revoked = true; notify(); }
     },
     logout(peer) {
+      requireTime();
       const s = sessions.get(peer);
       if (s) { s.revoked = true; notify(); }
     },
