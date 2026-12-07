@@ -11,11 +11,11 @@ const systemClock = Object.freeze({ now: Date.now, mono: () => performance.now()
 export function createPreviewLab({
   projection = { resourceInstance: randomUUID(), generation: 1, modeA: 'A', modeB: 'A' },
   clock = systemClock, versionFixture } = {}) {
-  return boot(randomUUID(), projection, clock, versionFixture);
+  return boot(randomUUID(), projection, fixtureTime(clock), versionFixture);
 }
 
 function boot(realmId, projection, clock, versionFixture) {
-  const auth = makeAuthority(realmId, projection, fixtureTime(clock), versionFixture);
+  const auth = makeAuthority(realmId, projection, clock, versionFixture);
   const planner = makePlanner();
   const admission = makeAdmission(auth, clock, planner);
   const transport = makeTransports(auth, admission, clock);
@@ -32,9 +32,10 @@ function boot(realmId, projection, clock, versionFixture) {
     stats: () => ({ authority: auth.stats(), admission: admission.stats(), parser: transport.stats() }), close,
     restart() {
       if (closed) throw new Error('Already closed');
+      const nextClock = clock.forRestart();
       const next = auth.state();
       close();
-      return boot(realmId, next, clock);
+      return boot(realmId, next, nextClock);
     },
   });
 }

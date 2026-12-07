@@ -202,10 +202,19 @@ scenario('B15', 0, async h => {
 
 scenario('B16', 1, async h => {
   const who = h.lab.fixtures.enroll({ channel: NATIVE }), req = h.authorize({ target: 'UNIT_B' }, who);
-  const v = await h.native(req, who);
+  const first = h.lab.native.challenge(who, req);
+  const v = await h.native(req, who, first);
   checkResult(v, 'WOULD_ALLOW', 'OK');
   assert.deepEqual(v.orderedSteps, ['SET_B']);
   assert.equal(v.status, undefined);
+  h.clock.advance(15_001);
+  const second = h.lab.native.challenge(who, req);
+  assert.ok(first && second && first !== second);
+  const replay = await h.native(req, who, second);
+  checkResult(replay, 'WOULD_ALLOW', 'OK');
+  assert.deepEqual(bytes(replay), bytes(v));
+  assert.equal(replay.previewId, v.previewId); assert.equal(replay.expiresAt, v.expiresAt);
+  assert.equal(h.lab.stats().authority.challengesUsed, 2);
 });
 
 scenario('B17', 0, async h => {
@@ -224,9 +233,10 @@ scenario('B18', 1, async h => {
   assert.equal(h.lab.stats().admission.active, 1);
   h.release();
   const [a, b] = await Promise.all([first, follower]); allow(a); allow(b);
-  h.clock.advance(100);
+  h.clock.advance(15_001);
   const three = h.challenge(req), c = await h.send(req, h.peer, three); allow(c);
   assert.deepEqual(bytes(a.body), bytes(b.body)); assert.deepEqual(bytes(a.body), bytes(c.body));
+  assert.equal(c.body.previewId, a.body.previewId); assert.equal(c.body.expiresAt, a.body.expiresAt);
   assert.equal(new Set([one, two, three]).size, 3); assert.ok(one && two && three);
   const stats = h.lab.stats();
   assert.equal(stats.authority.challengesUsed, 3); assert.equal(stats.admission.bindings, 1);

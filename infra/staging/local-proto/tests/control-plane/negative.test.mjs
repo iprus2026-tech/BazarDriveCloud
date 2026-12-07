@@ -1,5 +1,6 @@
 import { scenario, assert, flush, randomUUID, bytes, headerFields, browserFrame, nativeFrame,
-  browserCheck, checkResult, NATIVE } from './harness.mjs';
+  browserCheck, checkResult, BROWSER, NATIVE } from './harness.mjs';
+import { createPreviewLab } from '../../control-plane/preview.mjs';
 import { parseRequest, previewDigest, hashTuple } from '../../control-plane/protocol.mjs';
 
 scenario('X01-expiry-during-calculation', 1, async h => {
@@ -173,4 +174,438 @@ scenario('X15-restart-with-active-work', 2, async h => {
   const proof = next.browser.challenge(peer, fresh);
   const result = await browserFrame(next, peer, proof, bytes(fresh)); browserCheck(result, 200, 'WOULD_ALLOW', 'OK');
   assert.equal(result.body.previewInstanceId, next.previewInstanceId);
+});
+
+const channels = [BROWSER, NATIVE];
+const outcomes = {
+  OK: [200, 'WOULD_ALLOW'], BUSY: [429, 'UNAVAILABLE'], EXPIRED: [410, 'EXPIRED'],
+  TIME_UNTRUSTED: [403, 'DENIED'], REVOKED: [403, 'DENIED'], OUT_OF_SCOPE: [403, 'DENIED'],
+  CSRF: [403, 'DENIED'], KEY_CONFLICT: [409, 'CONFLICT'], GENERATION_MISMATCH: [409, 'DENIED'],
+  NO_IDENTITY: [401, 'DENIED'], BAD_REQUEST: [400, 'DENIED'],
+};
+
+function caller(lab, channel, peer = lab.fixtures.enroll({ channel })) {
+  const browser = channel === BROWSER;
+  const adapter = browser ? lab.browser : lab.native;
+  const proof = req => adapter.challenge(peer, req);
+  return {
+    peer, proof, issue: options => lab.fixtures.authorize(peer, options),
+    open: (token = 'inert') => adapter.open(peer, token),
+    send: (req, token = proof(req)) => (browser ? browserFrame : nativeFrame)(lab, peer, token, bytes(req)),
+    check(reply, reason) {
+      const [status, decision] = outcomes[reason];
+      if (browser) { browserCheck(reply, status, decision, reason); return reply.body; }
+      checkResult(reply, decision, reason); return reply;
+    },
+  };
+}
+
+// All flight timers are already armed and the planner is paused. Its next timer
+// is the calculated result's expiry alarm. Run the stimulus after that save
+// but ahead of either adapter's publication callback, without firing a watchdog.
+async function freshDelivery(h, pending, stimulus) {
+  const schedule = h.clock.setTimer;
+  let crossings = 0;
+  try {
+    h.clock.setTimer = (fn, delay) => {
+      h.clock.setTimer = schedule;
+      const id = schedule(fn, delay);
+      queueMicrotask(() => { crossings++; stimulus(); });
+      return id;
+    };
+    h.release();
+    const replies = await Promise.all(pending);
+    assert.equal(crossings, 1, 'crossed the cache-save / fresh-delivery boundary');
+    return replies;
+  } finally { h.clock.setTimer = schedule; }
+}
+
+for (const channel of channels) {
+  for (const offset of [-1, 0, 1]) {
+    scenario('X16-fresh-delivery-' + channel + '-' + offset, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue(), start = h.clock.mono();
+      const expires = h.clock.now() + 60_000;
+      h.hold();
+      const original = c.send(req);
+      h.clock.elapseWithoutTimers(4000);
+      const follower = c.send(req);
+      const replies = await freshDelivery(h, [original, follower], () =>
+        h.clock.elapseWithoutTimers(start + 15_000 + offset - h.clock.mono()));
+      const reason = offset < 0 ? 'OK' : 'BUSY';
+      const [first, joined] = replies.map(reply => c.check(reply, reason));
+      assert.deepEqual(bytes(joined), bytes(first));
+      const replay = c.check(await c.send(req), 'OK');
+      const again = c.check(await c.send(req), 'OK');
+      assert.equal(Date.parse(replay.expiresAt), expires);
+      assert.deepEqual(bytes(again), bytes(replay));
+      if (reason === 'OK') assert.deepEqual(bytes(first), bytes(replay));
+      assert.equal(h.lab.stats().authority.challengesUsed, 4);
+      Object.assign(h.details, { deliveryOffsetMs: offset, freshReason: reason, replay: 'identical' });
+    });
+  }
+
+  scenario('X16-independent-fresh-callers-' + channel, 1, async h => {
+    const c = caller(h.lab, channel), req = c.issue();
+    h.hold();
+    const first = c.send(req);
+    h.clock.elapseWithoutTimers(4000);
+    const follower = c.send(req), wall = h.clock.now;
+    try {
+      const replies = await freshDelivery(h, [first, follower], () => {
+        h.clock.elapseWithoutTimers(10_999);
+        // Two publication samples: one still at D-1, the next at D.
+        let firstSample = true;
+        h.clock.now = () => {
+          if (!firstSample) { h.clock.now = wall; h.clock.elapseWithoutTimers(1); }
+          firstSample = false;
+          return wall();
+        };
+      });
+      const saved = c.check(replies[0], 'OK');
+      c.check(replies[1], 'BUSY');
+      assert.deepEqual(bytes(c.check(await c.send(req), 'OK')), bytes(saved));
+    } finally { h.clock.now = wall; }
+  });
+
+  for (const elapsed of [15_000, 15_001]) {
+    scenario('X17-late-calculation-' + channel + '-' + elapsed, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue(), waiting = c.issue();
+      h.hold();
+      const calls = [c.send(req), c.send(waiting)];
+      assert.equal(h.lab.stats().admission.waiting, 1);
+      h.clock.elapseWithoutTimers(elapsed);
+      h.release();
+      for (const reply of await Promise.all(calls)) c.check(reply, 'BUSY');
+      for (const key of [req, waiting]) c.check(await c.send(key), 'BUSY');
+      assert.equal(h.lab.stats().admission.permitReservations, 2);
+    });
+  }
+
+  for (const field of ['sessionMs', 'grantMs', 'approvalMs', 'permitMs']) {
+    scenario('X18-binding-order-' + channel + '-' + field, 4, async h => {
+      // Binding only; both elapsed, binding first; deadline first; exact tie.
+      for (const [ttl, at, reason] of [[14_000, 14_000, 'EXPIRED'], [14_999, 15_001, 'EXPIRED'],
+        [15_001, 15_002, 'BUSY'], [15_000, 15_000, 'EXPIRED']]) {
+        const session = field === 'sessionMs';
+        const peer = h.lab.fixtures.enroll({ channel, sessionMs: session ? ttl : undefined });
+        const c = caller(h.lab, channel, peer), req = c.issue(session ? {} : { [field]: ttl });
+        const replayProof = c.proof(req);
+        h.hold();
+        const [fresh] = await freshDelivery(h, [c.send(req)], () => h.clock.elapseWithoutTimers(at));
+        c.check(fresh, reason);
+        c.check(await c.send(req, replayProof), 'EXPIRED');
+      }
+    });
+  }
+
+  for (const source of ['fresh', 'replay']) {
+    for (const change of ['revoke', 'logout', 'policy', 'generation', ...(source === 'replay' ? ['expiry'] : [])]) {
+      scenario('X19-at-delivery-' + channel + '-' + source + '-' + change, source === 'fresh' ? 1 : 0, async h => {
+        const c = caller(h.lab, channel), req = c.issue({ permitMs: 2000 }), owner = h.lab.fixtures;
+        let cached;
+        if (source === 'fresh') h.hold();
+        else { cached = c.check(await c.send(req), 'OK'); h.startStimulus(); }
+        const actions = {
+          revoke: ['REVOKED', () => owner.revoke(req.fixturePermitRef)],
+          logout: ['REVOKED', () => owner.logout(c.peer)],
+          policy: ['OUT_OF_SCOPE', () => owner.changePolicy()],
+          generation: ['GENERATION_MISMATCH', () => owner.publishFixture({ ...h.projection(), generation: req.expectedGeneration + 1 })],
+          expiry: ['EXPIRED', () => h.clock.elapseWithoutTimers(Date.parse(cached.expiresAt) - h.clock.now())],
+        };
+        const [reason, invalidate] = actions[change], pending = c.send(req);
+        if (source === 'fresh') await freshDelivery(h, [pending], invalidate);
+        else invalidate();
+        c.check(await pending, reason);
+      });
+    }
+  }
+
+  scenario('X20-replay-ownership-' + channel, 0, async h => {
+    const c = caller(h.lab, channel), other = caller(h.lab, channel), req = c.issue(), spent = c.proof(req);
+    const saved = c.check(await c.send(req, spent), 'OK');
+    h.startStimulus();
+    c.check(await c.send(req, spent), channel === BROWSER ? 'CSRF' : 'OUT_OF_SCOPE');
+    other.check(await other.send(req), 'OUT_OF_SCOPE');
+    c.check(await c.send({ ...req, args: { mode: 'A' } }), 'KEY_CONFLICT');
+    assert.deepEqual(bytes(c.check(await c.send(req), 'OK')), bytes(saved));
+    assert.equal(h.lab.stats().admission.permitReservations, 1);
+  });
+
+  // Both callers were admitted before the correction. The sample at D in the
+  // after-D case records that the permit was still live when the deadline passed.
+  for (const correction of ['none', 'before-D', 'after-D']) {
+    scenario('X26-qa-clock-order-' + channel + '-' + correction, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue({ permitMs: 15_100 });
+      const expiresAt = h.clock.now() + 15_100;
+      h.hold();
+      const original = c.send(req);
+      h.clock.elapseWithoutTimers(4000);
+      const follower = c.send(req);
+      let witness;
+      const replies = await freshDelivery(h, [original, follower], () => {
+        const before = correction === 'before-D';
+        h.clock.elapseWithoutTimers((before ? 14_999 : 15_000) - h.clock.mono());
+        if (before) h.clock.correctWall(200);
+        witness = c.proof(req); // a trusted sample; no timer or second planner
+        h.clock.elapseWithoutTimers(15_001 - h.clock.mono());
+        if (correction === 'after-D') h.clock.correctWall(200);
+      });
+      assert.ok(witness);
+      for (const reply of replies) c.check(reply, 'BUSY');
+      const replay = await c.send(req);
+      if (correction === 'none') {
+        const saved = c.check(replay, 'OK');
+        assert.equal(Date.parse(saved.expiresAt), expiresAt);
+        assert.deepEqual(bytes(c.check(await c.send(req), 'OK')), bytes(saved));
+      } else c.check(replay, 'EXPIRED');
+      Object.assign(h.details, { correction, deadline: 15_000, frameExpiry: 15_100,
+        deliveryMono: h.clock.mono(), fresh: ['BUSY', 'BUSY'], replay: correction === 'none' ? 'OK' : 'EXPIRED' });
+    });
+  }
+
+  // One shared permit expires at UTC +15100. A correction before the *join*
+  // yields E(original)=15100, E(follower)=4000+(15100-4200)=14900.
+  for (const stage of ['delivery', 'calculation', 'watchdog']) {
+    scenario('X27-distinct-frame-expiries-' + channel + '-' + stage, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue({ permitMs: 15_100 });
+      h.hold();
+      const original = c.send(req);
+      h.clock.elapseWithoutTimers(4000);
+      h.clock.correctWall(200);
+      const pending = [original, c.send(req)];
+      assert.equal(h.lab.stats().admission.active, 1);
+      if (stage === 'delivery') {
+        await freshDelivery(h, pending, () => h.clock.elapseWithoutTimers(11_001));
+      } else if (stage === 'calculation') {
+        h.clock.elapseWithoutTimers(11_001);
+        h.release(); // no watchdog, late worker completion
+      } else {
+        h.clock.advance(11_001); // timers cancel the paused worker; no resume before publication
+      }
+      const [first, joined] = await Promise.all(pending);
+      c.check(first, 'BUSY'); c.check(joined, 'EXPIRED');
+      c.check(await c.send(req), 'EXPIRED');
+      await flush();
+      assertDrained(h.lab, h.clock);
+      Object.assign(h.details, { stage, deadline: 15_000, frameExpiries: [15_100, 14_900],
+        deliveryMono: h.clock.mono(), fresh: ['BUSY', 'EXPIRED'] });
+    });
+  }
+
+  for (const [at, reason] of [[14_899, 'OK'], [14_900, 'EXPIRED']]) {
+    scenario('X28-live-authority-before-frame-expiry-' + channel + '-' + at, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue({ permitMs: 15_100 });
+      h.hold();
+      const replies = await freshDelivery(h, [c.send(req), c.send(req)], () => {
+        h.clock.elapseWithoutTimers(at);
+        h.clock.correctWall(200);
+      });
+      for (const reply of replies) c.check(reply, reason);
+      c.check(await c.send(req), reason);
+      Object.assign(h.details, { deadline: 15_000, frameExpiry: 15_100, deliveryMono: at,
+        correctedUtcOffset: at + 200, fresh: reason });
+    });
+  }
+
+  for (const late of ['calculation', 'delivery']) {
+    scenario('X29-corrected-clock-cache-' + channel + '-' + late, 1, async h => {
+      const c = caller(h.lab, channel), req = c.issue(), expiresAt = h.clock.now() + 60_000;
+      h.hold();
+      const pending = [c.send(req), c.send(req)];
+      const crossDeadline = () => { h.clock.elapseWithoutTimers(15_001); h.clock.correctWall(200); };
+      if (late === 'calculation') { crossDeadline(); h.release(); }
+      else await freshDelivery(h, pending, crossDeadline);
+      for (const reply of await Promise.all(pending)) c.check(reply, 'BUSY');
+      const replay = await c.send(req);
+      if (late === 'calculation') c.check(replay, 'BUSY');
+      else {
+        const saved = c.check(replay, 'OK'), again = c.check(await c.send(req), 'OK');
+        assert.equal(Date.parse(saved.expiresAt), expiresAt);
+        assert.equal(again.previewId, saved.previewId);
+        assert.deepEqual(bytes(again), bytes(saved));
+      }
+      Object.assign(h.details, { late, replay: late === 'calculation' ? 'BUSY' : 'OK' });
+    });
+  }
+
+  scenario('X30-tied-original-and-follower-' + channel, 3, async h => {
+    for (const [offset, reason] of [[-1, 'OK'], [0, 'EXPIRED'], [1, 'EXPIRED']]) {
+      const c = caller(h.lab, channel), req = c.issue({ permitMs: 15_000 });
+      h.hold();
+      const first = c.send(req);
+      h.clock.elapseWithoutTimers(1000);
+      const pending = [first, c.send(req)];
+      const replies = await freshDelivery(h, pending, () => {
+        h.clock.elapseWithoutTimers(14_000 + offset);
+        if (offset > 0) h.clock.correctWall(200);
+      });
+      for (const reply of replies) c.check(reply, reason);
+    }
+    h.details.tieOutcomes = ['OK', 'EXPIRED', 'EXPIRED'];
+  });
+}
+
+function oneClockRead(clock, reading, value) {
+  const normal = clock[reading];
+  clock[reading] = () => { clock[reading] = normal; return value; };
+}
+
+function assertDrained(lab, clock) {
+  const { parser, admission } = lab.stats();
+  assert.deepEqual([parser.readers, parser.allocated, admission.waiting, admission.active, admission.workers, clock.pending()],
+    [0, 0, 0, 0, 0, 0]);
+}
+
+for (const channel of channels) {
+  const opposite = channel === BROWSER ? NATIVE : BROWSER;
+  for (const [fault, value] of [['regression', 99], ['NaN', NaN], ['positive-infinity', Infinity],
+    ['negative-infinity', -Infinity], ['non-number-at-open', '100']]) {
+    scenario('X21-transport-fault-' + channel + '-' + fault, 1, async h => {
+      const c = caller(h.lab, channel), other = caller(h.lab, opposite);
+      const first = c.open(), second = other.open();
+      h.clock.elapseWithoutTimers(100);
+      const latest = other.open(); // the first frame never saw this high-water mark itself
+      const separate = createPreviewLab({ clock: h.clock, projection: h.projection() });
+      try {
+        oneClockRead(h.clock, 'mono', value);
+        if (fault === 'non-number-at-open') c.check(await c.open().result, 'TIME_UNTRUSTED');
+        else if (channel === BROWSER) first.headers({});
+        else first.write(Buffer.from([0]));
+        assert.equal(h.clock.mono(), 100, 'only the detecting transport observed a bad sample');
+        c.check(await first.result, 'TIME_UNTRUSTED');
+        for (const frame of [second, latest]) other.check(await frame.result, 'TIME_UNTRUSTED');
+        for (const client of [c, other]) client.check(await client.open().result, 'TIME_UNTRUSTED');
+        assertDrained(h.lab, h.clock);
+        assert.equal(h.observe().preview, 0);
+        const independent = caller(separate, opposite);
+        independent.check(await independent.send(independent.issue()), 'OK');
+      } finally { separate.close(); }
+      assertDrained(separate, h.clock);
+    });
+  }
+
+  scenario('X22-cancel-under-load-' + channel, 0, async h => {
+    const c = caller(h.lab, channel), other = caller(h.lab, opposite);
+    const cached = c.issue(), held = c.issue(), wait = other.issue();
+    c.check(await c.send(cached), 'OK');
+    h.hold();
+    const pending = [[c, c.send(held)], [c, c.send(held)], [other, other.send(wait)], [c, c.send(cached)],
+      [c, c.send({ ...cached, args: { mode: 'A' } })]]; // also a denial awaiting adapter publication
+    const [web, native] = channel === BROWSER ? [c, other] : [other, c];
+    const header = web.open(), prefix = native.open(), webBody = web.open(), nativeBody = native.open();
+    prefix.write(Buffer.from([0]));
+    webBody.headers({ method: 'POST', path: '/preview', fields: headerFields(Buffer.alloc(8), 'inert') });
+    webBody.write(Buffer.from([123]));
+    nativeBody.write(Buffer.from([0, 0, 0, 8, 123]));
+    pending.push([web, header.result], [native, prefix.result], [web, webBody.result], [native, nativeBody.result]);
+    const before = h.lab.stats();
+    assert.deepEqual([before.parser.readers, before.parser.allocated, before.admission.workers, before.admission.waiting],
+      [4, 16, 1, 1]);
+    h.startStimulus();
+    assert.equal(h.observe().preview, 2, 'one cached calculation and one paused worker');
+    oneClockRead(h.clock, 'mono', NaN);
+    pending.push([c, c.open().result]);
+    for (const [client, response] of pending) client.check(await response, 'TIME_UNTRUSTED');
+    await flush(); // no further chunk, timer callback, end(), or manual planner resume
+    assertDrained(h.lab, h.clock);
+    assert.equal(h.lab.stats().admission.permitReservations, 3);
+    h.details.cancelledResponses = pending.length;
+  });
+
+  for (const detector of ['authority', 'admission']) {
+    scenario('X23-irreversible-' + channel + '-' + detector, 0, async h => {
+      const c = caller(h.lab, channel), other = caller(h.lab, opposite), owner = h.lab.fixtures;
+      const req = c.issue(), second = other.issue(), token = c.proof(req), secondToken = other.proof(second);
+      const recipient = owner.enroll({ role: 'CONSUMER' });
+      owner.assignVersion(recipient);
+      assert.equal(owner.versionMetadata(recipient).versionRef, h.versionRef);
+      c.check(await c.send(req), 'OK');
+      let flight;
+      if (detector === 'admission') { h.hold(); flight = c.send(c.issue()); }
+      const before = h.lab.stats().authority;
+      h.startStimulus();
+      h.clock.correctWall(2001);
+      if (detector === 'authority') assert.equal(c.proof(req), null);
+      else { h.release(); c.check(await flight, 'TIME_UNTRUSTED'); }
+      h.clock.correctWall(-2001);
+      for (const [client, request, proof] of [[c, req, token], [other, second, secondToken]]) {
+        assert.equal(client.proof(request), null);
+        client.check(await client.send(request, proof), 'TIME_UNTRUSTED');
+      }
+      for (const operation of [() => owner.enroll(), () => c.issue(), () => owner.revoke(req.fixtureGrantRef),
+        () => owner.logout(c.peer), () => owner.changePolicy(), () => owner.assignVersion(recipient),
+        () => owner.publishFixture({ ...h.projection(), generation: req.expectedGeneration + 1 })]) {
+        assert.throws(operation, /Fixture authority unavailable/);
+      }
+      assert.equal(owner.versionMetadata(recipient), null);
+      assert.equal(owner.readAssignedVersion(recipient, h.versionRef), null);
+      assert.deepEqual(h.lab.stats().authority, before);
+      assertDrained(h.lab, h.clock);
+    });
+  }
+}
+
+scenario('X24-controlled-restart-both-transports', 2, async h => {
+  const old = [];
+  for (const channel of channels) {
+    const c = caller(h.lab, channel), req = c.issue();
+    const result = c.check(await c.send(req), 'OK');
+    old.push({ channel, c, req, token: c.proof(req), result });
+  }
+  const recipient = h.lab.fixtures.enroll({ role: 'CONSUMER' });
+  h.lab.fixtures.assignVersion(recipient);
+  h.hold();
+  const pending = old.map(({ c }) => c.send(c.issue()));
+  h.startStimulus();
+  oneClockRead(h.clock, 'mono', NaN);
+  const fault = old[0].c.open();
+  const next = h.restart(); // the source is healthy again; old responses have not yet been delivered
+  assert.notEqual(next.previewInstanceId, h.lab.previewInstanceId); assert.equal(next.realmId, h.lab.realmId);
+  const s = next.stats();
+  assert.deepEqual([s.authority.sessions, s.authority.fixturePermits, s.authority.proofs, s.admission.bindings,
+    s.admission.permitReservations, s.admission.workers, s.admission.waiting, s.parser.readers], Array(8).fill(0));
+  assert.equal(next.fixtures.versionMetadata(recipient), null);
+  old[0].c.check(await fault.result, 'TIME_UNTRUSTED');
+  for (const [i, { channel, c, req, token, result }] of old.entries()) {
+    c.check(await pending[i], 'TIME_UNTRUSTED');
+    const stale = caller(next, channel, c.peer);
+    stale.check(await stale.send(req, token), channel === BROWSER ? 'EXPIRED' : 'NO_IDENTITY');
+    const peer = next.fixtures.enroll({ channel, principalId: c.peer.principalId });
+    const fresh = caller(next, channel, peer), renewed = fresh.issue();
+    assert.notEqual(peer.trustedSessionRef, c.peer.trustedSessionRef);
+    for (const key of ['previewKey', 'fixtureGrantRef', 'fixtureApprovalRef', 'fixturePermitRef']) assert.notEqual(renewed[key], req[key]);
+    fresh.check(await fresh.send(req, token), 'EXPIRED');
+    fresh.check(await fresh.send(renewed, token), channel === BROWSER ? 'CSRF' : 'OUT_OF_SCOPE');
+    fresh.check(await fresh.send({ ...renewed, fixturePermitRef: req.fixturePermitRef }), 'OUT_OF_SCOPE');
+    fresh.check(await fresh.send(result, token), 'BAD_REQUEST');
+    const issued = fresh.check(await fresh.send(renewed), 'OK');
+    assert.equal(issued.previewInstanceId, next.previewInstanceId); assert.notEqual(issued.previewId, result.previewId);
+    assert.equal(c.proof(req), null);
+  }
+});
+
+scenario('X25-unhealthy-boot-and-restart', 0, async h => {
+  const wall = h.clock.now();
+  for (const [walls, monos] of [[[wall, wall], [NaN, 0]], [[NaN, wall], [0, 0]], [[wall, wall], [3, 2]],
+    [[wall, wall - 1], [0, 0]], [[wall, wall + 1001], [0, 0]], [[0, 0], [0, 0]]]) {
+    const clock = { ...h.clock, now: () => walls.shift(), mono: () => monos.shift() };
+    assert.throws(() => createPreviewLab({ clock }), /TIME_UNTRUSTED/);
+  }
+  const c = caller(h.lab, BROWSER), req = c.issue();
+  h.clock.elapseWithoutTimers(100);
+  const token = c.proof(req), existing = c.open();
+  h.clock.elapseWithoutTimers(-1); // locally consistent samples, but both precede the trusted anchor
+  assert.throws(() => h.restart(), /TIME_UNTRUSTED/);
+  c.check(await existing.result, 'TIME_UNTRUSTED');
+  assert.throws(() => h.restart(), /TIME_UNTRUSTED/);
+  h.clock.elapseWithoutTimers(3);
+  const normal = h.clock.mono;
+  let probes = 0;
+  h.clock.mono = () => ++probes === 2 ? normal() - 1 : normal();
+  try { assert.throws(() => h.restart(), /TIME_UNTRUSTED/); } finally { h.clock.mono = normal; }
+  h.clock.elapseWithoutTimers(-1); // the first valid restart probe is now the latest trusted anchor
+  assert.throws(() => h.restart(), /TIME_UNTRUSTED/);
+  assert.equal(c.proof(req), null);
+  c.check(await c.send(req, token), 'TIME_UNTRUSTED');
+  assertDrained(h.lab, h.clock);
 });

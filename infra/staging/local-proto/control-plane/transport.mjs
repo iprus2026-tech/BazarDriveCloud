@@ -36,19 +36,20 @@ export function makeTransports(auth, admission, clock) {
   function open(kind, peer, proof) {
     const browser = kind === BROWSER;
     const format = (body, status) => browser ? httpResult(body, status) : body;
+    const initial = closed ? null : clock.read();
     const s = auth.identity(peer, kind), owner = s?.peer.principalId;
     const count = counts.get(owner) ?? 0;
     const deferred = Promise.withResolvers();
-    const prefix = Buffer.alloc(4);
-    let prefixUsed = 0, body = null, used = 0, timer = null, done = false;
-    let lastMono = clock.mono(), deadline = lastMono + 3000;
+    let prefix = null, prefixUsed = 0, body = null, used = 0, timer = null, done = false;
+    let deadline = initial ? initial.mono + 3000 : null;
 
     function detach() {
       done = true;
       clock.clearTimer(timer);
+      prefix = null;
       if (body) allocated -= body.length;
       body = null;
-      if (readers.delete(cancel)) {
+      if (readers.delete(reject)) {
         const left = counts.get(owner) - 1;
         if (left) counts.set(owner, left); else counts.delete(owner);
       }
@@ -56,46 +57,47 @@ export function makeTransports(auth, admission, clock) {
     function reject(reason, status) {
       if (!done) { detach(); deferred.resolve(format(deny(reason), status)); }
     }
-    function cancel() { reject('EXPIRED'); }
     function withinDeadline() {
-      const at = clock.mono();
-      if (!Number.isFinite(at) || at < lastMono) reject('TIME_UNTRUSTED');
-      else if (!done && at >= deadline) reject('BAD_REQUEST', 408);
-      lastMono = at;
-      return !done;
+      if (done) return null;
+      const sample = clock.read(); // a fault synchronously cancels every reader, including this one
+      if (sample && sample.mono >= deadline) reject('BAD_REQUEST', 408);
+      return done ? null : sample;
     }
-    function arm() {
+    function arm(sample) {
       clock.clearTimer(timer);
       timer = clock.setTimer(() => {
-        if (withinDeadline()) arm();
-      }, Math.max(0, Math.ceil(deadline - clock.mono())));
+        const next = withinDeadline();
+        if (next) arm(next);
+      }, Math.max(0, Math.ceil(deadline - sample.mono)));
     }
-    function begin(length) {
+    function begin(length, sample) {
       if (length > BODY_LIMIT) return reject('BAD_REQUEST', 413);
       if (!Number.isInteger(length) || length < 1) return reject('BAD_REQUEST', 400);
       body = Buffer.alloc(length);
       allocated += length;
       peakBytes = Math.max(peakBytes, allocated);
-      deadline = clock.mono() + 5000;
-      arm();
+      deadline = sample.mono + 5000;
+      arm(sample);
     }
     function headers(meta) {
-      if (!withinDeadline()) return;
+      const sample = withinDeadline();
+      if (!sample) return;
       if (body) return reject('BAD_REQUEST', 400);
       const h = browserHead(meta);
       if (h.reason) return reject(h.reason, h.status);
       proof = h.proof;
-      begin(h.length);
+      begin(h.length, sample);
     }
     function write(chunk) {
-      if (!withinDeadline()) return;
+      const sample = withinDeadline();
+      if (!sample) return;
       if (!(chunk instanceof Uint8Array)) return reject('BAD_REQUEST', 400);
       if (!body && !browser) {
         const n = Math.min(4 - prefixUsed, chunk.length);
         prefix.set(chunk.subarray(0, n), prefixUsed);
         prefixUsed += n;
         if (prefixUsed < 4) return;
-        begin(prefix.readUInt32BE());
+        begin(prefix.readUInt32BE(), sample);
         if (done) return;
         chunk = chunk.subarray(n);
       }
@@ -118,34 +120,39 @@ export function makeTransports(auth, admission, clock) {
       detach(); // no raw body retained while waiting for admission
       const call = auth.transport(kind, peer, proof, req);
       if (call.reason) deferred.resolve(format(deny(call.reason)));
-      else Promise.resolve(admission.submit(call)).then(
-        value => deferred.resolve(format(admission.atDelivery(call, value))),
-        () => deferred.resolve(format(deny('BUSY'))),
-      );
+      else {
+        const delivery = admission.submit(call);
+        const publish = value => deferred.resolve(format(admission.atDelivery(call, delivery, value)));
+        Promise.resolve(delivery.result).then(publish, () => publish(deny('BUSY')));
+      }
       return deferred.promise;
     }
-    if (closed) cancel();
-    else if (!Number.isFinite(lastMono)) reject('TIME_UNTRUSTED');
+    if (!initial) reject(clock.untrusted ? 'TIME_UNTRUSTED' : 'EXPIRED');
     else if (!browser && !s) reject('NO_IDENTITY'); // an untrusted native server gets no frame
     else if (!browser && (typeof proof !== 'string' || proof.length > 128)) reject('OUT_OF_SCOPE');
     else if (s && s.role !== 'OPERATOR') reject('OUT_OF_SCOPE');
     else if (readers.size >= 32 || count >= 4) reject('BUSY');
     else {
-      readers.add(cancel);
+      if (!browser) prefix = Buffer.alloc(4);
+      readers.add(reject);
       counts.set(owner, count + 1);
       peakReaders = Math.max(peakReaders, readers.size);
       peakPrincipal = Math.max(peakPrincipal, count + 1);
-      arm();
+      arm(initial);
     }
     const frame = { write, end, result: deferred.promise };
     if (browser) frame.headers = headers;
     return Object.freeze(frame);
   }
 
+  function cancelReaders(reason) {
+    for (const cancel of readers) cancel(reason);
+  }
+  clock.onFault(() => cancelReaders('TIME_UNTRUSTED'));
   return {
     browser: Object.freeze({ open: peer => open(BROWSER, peer), challenge: (peer, req) => auth.challenge(BROWSER, peer, req) }),
     native: Object.freeze({ open: (peer, proof) => open(NATIVE, peer, proof), challenge: (peer, req) => auth.challenge(NATIVE, peer, req) }),
     stats: () => ({ readers: readers.size, allocated, peakReaders, peakPrincipal, peakBytes }),
-    close() { closed = true; for (const cancel of readers) cancel(); },
+    close() { closed = true; cancelReaders('EXPIRED'); },
   };
 }
