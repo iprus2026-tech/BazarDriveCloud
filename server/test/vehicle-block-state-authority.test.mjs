@@ -246,6 +246,41 @@ async function orderedRace(db, winner, waiter, whileWaiting) {
   }
 }
 
+for (const action of ['APPLY', 'LIFT']) {
+  test(`human ${action} FK is compatible with a waiting shift-open by the same user`, dbTest, async t => {
+    const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+    const command = { vehicleId, blockReason: 'SAFETY_HOLD' };
+    const authorize = (_client, scope) => scope.action === action && scope.vehicleId === vehicleId &&
+      scope.blockReason === command.blockReason ? { userId: driverId } : null;
+    assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+    const before = await readSelection(db, driverId);
+    const seed = action === 'LIFT' ? await applyVehicleBlock(db, command, safety) : null;
+    let write;
+    const [, opened] = await orderedRace(db, writer => writer.tx(c => lockVehicleById(c, vehicleId)),
+      reader => openDriverShift(reader, driverId), async c => {
+        // Observed wait on vehicle: the reader already holds driver authority. The
+        // actual INSERT/UPDATE must be able to reference that very user's key now.
+        write = action === 'APPLY' ? await applyVehicleBlock(within(db, c), command, authorize)
+          : await liftVehicleBlock(within(db, c), { blockId: seed.blockId }, authorize);
+      });
+    const { rows: [row] } = await db.query('SELECT * FROM vehicle_operational_block WHERE id=$1', [write.blockId]);
+    if (action === 'APPLY') {
+      assert.equal(write.code, 'APPLIED');
+      assert.equal(row.applied_by_user_id, driverId);
+      assert.equal(row.status, 'ACTIVE');
+      assert.deepEqual(opened, { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+      assert.equal(await findOpenShiftForDriver(db, driverId), null);
+    } else {
+      assert.equal(write.code, 'LIFTED');
+      assert.equal(row.lifted_by_user_id, driverId);
+      assert.equal(row.status, 'LIFTED');
+      assert.equal(opened.code, 'OPENED');
+      assert.equal((await findOpenShiftForDriver(db, driverId)).assignment_id, assignmentId);
+    }
+    assert.deepEqual(await readSelection(db, driverId), before);
+  });
+}
+
 for (const operation of ['selection', 'shift-open']) {
   test(`expiry while ${operation} waits: a later lift cannot admit the expired assignment`, dbTest, async t => {
     const { db, driverId, vehicleId, assignmentId } = await fixture(t);

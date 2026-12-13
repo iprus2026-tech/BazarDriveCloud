@@ -22,8 +22,10 @@
 // Returns the locked user id, or null if no such user (caller decides how to treat that —
 // this primitive does not assume the caller has already resolved the driver's existence).
 export async function lockDriverAuthority(db, driverId) {
+  // Serialize driver operations without conflicting with the KEY SHARE that PostgreSQL
+  // takes for a hold's human-actor FK. A driver and that authorized actor may be the same user.
   const { rows } = await db.query(
-    `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+    `SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [driverId],
   );
   return rows[0]?.id ?? null;
