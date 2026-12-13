@@ -59,25 +59,25 @@ export async function lockAssignmentById(db, id) {
   return rows[0] ?? null;
 }
 
-// Lock the assignment row AND compute assignmentEntitledAt(now()) authoritatively inside
-// PostgreSQL — the boolean is derived from the DATABASE's own now(), never a JS Date, so
-// there is no app/DB clock-skew window between "read" and "decide" (mirrors the rides.js
-// pg_* computed-flag convention, e.g. lockConflictRideForSelection). This is the ENTITLEMENT
-// half only (status / starts_at / ends_at) — the operational half (vehicle.archived +
-// vehicleBlockState(t)) has no storage yet in 01B (see domain/vehicle-assignment.js header);
-// a caller composing the full tri-state usability decision must still separately check
-// vehicle.archived and consult whatever future block-state source 01C wires in.
-export async function lockAssignmentForEntitlementCheck(db, id) {
+// The caller holds this assignment row. Preserve the PG range's full timestamp precision;
+// do not round-trip its bounds through JS Date or use a transaction-start timestamp.
+export async function readAssignmentEntitlement(db, assignment) {
+  if (assignment.status === 'ENDED' || assignment.status === 'REVOKED') return assignment.status;
+  if (assignment.status !== 'ACTIVE' || !assignment.entitlement_window) return 'UNKNOWN';
   const { rows } = await db.query(
-    `SELECT *,
-            (status = 'ACTIVE' AND starts_at <= now()
-              AND (ends_at IS NULL OR now() < ends_at)) AS entitled_now
-       FROM vehicle_driver_assignments
-      WHERE id = $1
-      FOR UPDATE`,
-    [id],
-  );
-  return rows[0] ?? null;
+    `SELECT CASE WHEN $1::tstzrange @> t THEN 'CURRENT'
+                 WHEN t < lower($1::tstzrange) THEN 'BEFORE_START'
+                 ELSE 'ELAPSED' END AS entitlement
+       FROM (SELECT clock_timestamp() AS t) observed`, [assignment.entitlement_window]);
+  return rows[0]?.entitlement ?? 'UNKNOWN';
+}
+
+// Compatibility read for repository callers. This observation is not permission to write
+// after subsequent lock waits.
+export async function lockAssignmentForEntitlementCheck(db, id) {
+  const assignment = await lockAssignmentById(db, id);
+  if (!assignment) return null;
+  return { ...assignment, entitled_now: await readAssignmentEntitlement(db, assignment) === 'CURRENT' };
 }
 
 // List a driver's assignments, optionally filtered to one lifecycle status

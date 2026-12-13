@@ -464,7 +464,7 @@ test('PROOF 10a — source order: per-driver lock -> no-op re-read/short-circuit
   const setBody = src.slice(src.indexOf('export async function setDriverSelection'), src.indexOf('export async function clearDriverSelection'));
   orderInBody(setBody, [
     'lockDriverAuthority', 'readSelection', 'ALREADY_SELECTED', 'guardSelectionMutation',
-    'lockAssignmentForEntitlementCheck', 'lockVehicleById', 'decideAssignmentUsability', 'setSelection',
+    'lockAssignmentById', 'lockVehicleById', 'decideAssignmentUsability', 'setSelection',
   ], 'setDriverSelection');
 
   // clearDriverSelection: per-driver lock -> guard -> clear.

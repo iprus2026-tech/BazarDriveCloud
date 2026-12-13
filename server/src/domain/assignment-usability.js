@@ -11,9 +11,9 @@
 // domain/vehicle-assignment.js already anticipated this move: its header says "Composing the
 // full tri-state assignmentUsabilityDecision(t) therefore belongs to a later slice, once a
 // block-state source exists" — this file is that composition. It still only decides the
-// ENTITLEMENT half from authoritative storage (via the caller's PostgreSQL-computed
-// `entitled_now` on the LOCKED assignment row); the OPERATIONAL half's block state comes from
+// ENTITLEMENT half from the locked assignment and fresh database time; the OPERATIONAL half comes from
 // an INJECTED server resolver, never client input.
+import { readAssignmentEntitlement } from '../repositories/vehicle_driver_assignments.js';
 
 // resolveVehicleBlockState is an INJECTED, internal server dependency — never client input.
 // The fallback for an uncomposed consumer always returns 'UNKNOWN'. The Backend binds
@@ -25,19 +25,16 @@ export async function defaultResolveVehicleBlockState(_vehicleId, _client) {
   return 'UNKNOWN';
 }
 
-// Classify WHICH confirmed-negative reason applies when a locked assignment's entitled_now is
-// false. status ENDED/REVOKED are unambiguous from the row alone. status ACTIVE but not
-// entitled_now means either the window hasn't opened yet (BEFORE_START) or it has closed
-// (ELAPSED) — distinguishing those needs a time reference, fetched here via a bare
-// `SELECT now()` (no table touched, so this does not violate vehicle_driver_assignments.js's
-// single-SQL-seam ownership of that table) so the comparison is anchored to PostgreSQL's own
-// clock, never the JS host clock — no app/DB clock-skew window.
-async function classifyEntitlementUnusableReason(client, assignment) {
-  if (assignment.status === 'ENDED') return 'ENDED';
-  if (assignment.status === 'REVOKED') return 'REVOKED';
-  const { rows: [{ server_now: serverNow }] } = await client.query('SELECT now() AS server_now');
-  if (assignment.starts_at != null && new Date(assignment.starts_at) > serverNow) return 'BEFORE_START';
-  return 'ELAPSED';
+// Also used for the idempotent shift-open reply and to explain a guarded write that
+// matched no window. An indeterminate read is never a confirmed negative for cleanup.
+export async function entitlementRefusal(client, assignment) {
+  let state;
+  try { state = await readAssignmentEntitlement(client, assignment); } catch { state = 'UNKNOWN'; }
+  if (state === 'CURRENT') return null;
+  if (['BEFORE_START', 'ELAPSED', 'ENDED', 'REVOKED'].includes(state)) {
+    return { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: state };
+  }
+  return { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
 }
 
 // The tri-state usability decision, in the frozen short-circuit order: confirmed
@@ -46,13 +43,12 @@ async function classifyEntitlementUnusableReason(client, assignment) {
 // once the first two are clear. Returns { decision: 'USABLE' | 'UNKNOWN' | 'UNUSABLE', reason }
 // — reason is null unless decision === 'UNUSABLE'.
 export async function decideAssignmentUsability(client, { assignment, vehicle, resolveVehicleBlockState }) {
-  if (!assignment.entitled_now) {
-    const reason = await classifyEntitlementUnusableReason(client, assignment);
-    return { decision: 'UNUSABLE', reason };
-  }
+  const refused = await entitlementRefusal(client, assignment);
+  if (refused?.reason) return { decision: 'UNUSABLE', reason: refused.reason };
   if (vehicle.archived) {
     return { decision: 'UNUSABLE', reason: 'ARCHIVED' };
   }
+  if (refused) return { decision: 'UNKNOWN', reason: null };
   let blockState;
   try {
     blockState = await resolveVehicleBlockState(vehicle.id, client);

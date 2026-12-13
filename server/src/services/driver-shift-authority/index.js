@@ -22,7 +22,7 @@
 // post-lock server read inside this transaction.
 
 import { lockDriverAuthority, readSelection, clearSelection } from '../../repositories/driver_active_vehicle.js';
-import { lockAssignmentForEntitlementCheck } from '../../repositories/vehicle_driver_assignments.js';
+import { lockAssignmentById } from '../../repositories/vehicle_driver_assignments.js';
 import { lockVehicleById } from '../../repositories/vehicles.js';
 import {
   findOpenShiftForDriver, findOpenShiftForVehicle, lockOpenShiftForDriver,
@@ -35,7 +35,7 @@ import { findActiveRideForDriver } from '../../repositories/rides.js';
 // BD-DRIVER-SHIFT-AUTHORITY-01C-A so the driver-initiated selection-mutation service
 // (services/driver-vehicle-assignment-authority/index.js) composes the SAME decision from ONE
 // copy. Shift-open uses the composed Backend read; reconciliation is not activated here.
-import { decideAssignmentUsability, defaultResolveVehicleBlockState } from '../../domain/assignment-usability.js';
+import { decideAssignmentUsability, defaultResolveVehicleBlockState, entitlementRefusal } from '../../domain/assignment-usability.js';
 
 // Re-exported unchanged so existing importers (test/driver-shift-authority.test.mjs) keep
 // their import path.
@@ -61,7 +61,7 @@ export async function openDriverShift(db, driverId, opts = {}) {
     const selection = await readSelection(client, driverId);
     if (!selection) return { ok: false, code: 'NO_ACTIVE_VEHICLE_SELECTION' };
 
-    const assignment = await lockAssignmentForEntitlementCheck(client, selection.assignment_id);
+    const assignment = await lockAssignmentById(client, selection.assignment_id);
     if (!assignment) return { ok: false, code: 'ASSIGNMENT_NOT_FOUND' }; // defensive: composite FK should make this unreachable.
     if (assignment.driver_id !== driverId) return { ok: false, code: 'ASSIGNMENT_DRIVER_MISMATCH' }; // defensive: same guarantee.
 
@@ -84,6 +84,8 @@ export async function openDriverShift(db, driverId, opts = {}) {
       // "Operations contract" idempotency). Any OTHER open shift for this driver is a genuine
       // conflict.
       if (existingDriverShift.vehicle_id === vehicleId && existingDriverShift.assignment_id === assignment.id) {
+        const refused = await entitlementRefusal(client, assignment);
+        if (refused) return refused;
         return { ok: true, code: 'ALREADY_OPEN', shift: existingDriverShift, idempotent: true };
       }
       return { ok: false, code: 'DRIVER_SHIFT_ALREADY_OPEN' };
@@ -100,7 +102,8 @@ export async function openDriverShift(db, driverId, opts = {}) {
     }
 
     try {
-      const shift = await insertOpenShift(client, { driverId, vehicleId, assignmentId: assignment.id });
+      const shift = await insertOpenShift(client, { driverId, vehicleId, assignmentId: assignment.id }, assignment.entitlement_window);
+      if (!shift) return await entitlementRefusal(client, assignment) ?? { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
       return { ok: true, code: 'OPENED', shift };
     } catch (err) {
       // Last-resort translation of a genuine race that slipped past the checks above (e.g. a
@@ -203,7 +206,7 @@ export async function reconcileAssignmentUnusableShift(db, shiftId, opts = {}) {
     // 3-5. The frozen global order: per-driver -> assignment -> vehicle, using the SEED's
     // pinned values (safe: driver_id/assignment_id/vehicle_id can never change for this row).
     await lockDriverAuthority(client, seed.driver_id);
-    const assignment = await lockAssignmentForEntitlementCheck(client, seed.assignment_id);
+    const assignment = await lockAssignmentById(client, seed.assignment_id);
     const vehicle = await lockVehicleById(client, seed.vehicle_id);
 
     // 6. The shift row itself, LOCKED, LAST, by its exact id (never by driver_id — this call

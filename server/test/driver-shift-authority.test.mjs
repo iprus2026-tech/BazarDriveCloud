@@ -892,7 +892,7 @@ test('assignment-revoke race: the locked entitlement row blocks a concurrent REV
 // plain, non-native async function; V8 preserves the original source text).
 test('lock-order structural assertion: reconcileAssignmentUnusableShift references locks in the frozen global order', { skip: SKIP }, () => {
   const src = reconcileAssignmentUnusableShift.toString();
-  const order = ['findShiftById', 'lockDriverAuthority', 'lockAssignmentForEntitlementCheck', 'lockVehicleById', 'lockOpenShiftById'];
+  const order = ['findShiftById', 'lockDriverAuthority', 'lockAssignmentById', 'lockVehicleById', 'lockOpenShiftById'];
   const indices = order.map((name) => src.indexOf(name));
   for (const idx of indices) assert.notEqual(idx, -1, 'every expected identifier must appear in the source');
   for (let i = 1; i < indices.length; i += 1) {
