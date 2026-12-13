@@ -153,12 +153,12 @@ One server transaction, in exactly this order (inherited and extended from Assig
 
 ```text
 db.tx
-  -> stable per-driver authority lock            -- lockDriverAuthority(driverId): users(id) FOR UPDATE
+  -> stable per-driver authority lock            -- lockDriverAuthority(driverId): users(id) FOR NO KEY UPDATE
                                                   --   (or advisory(driverId)) — the SAME lock Assignment
                                                   --   Authority's select/switch/clear already use
   -> re-read driver_active_vehicle UNDER the lock -- never a value cached earlier in the request
   -> assert a selection still exists (state is not NONE)
-  -> lock the selected vehicle_driver_assignments row  -- lockAssignmentForEntitlementCheck (existing primitive)
+  -> lock the selected vehicle_driver_assignments row  -- lockAssignmentById; not a pre-wait time decision
   -> derive/pin vehicle_id from THAT locked assignment row -- never a client-supplied vehicle_id
   -> lock the vehicle row / required dependent authority
   -> assert assignmentUsabilityDecision(serverTime) == USABLE   -- UNUSABLE or UNKNOWN both abort
@@ -166,7 +166,8 @@ db.tx
   -> assert no OPEN driver_shift for this driver_id              -- re-check under lock, not trust the unique index alone
   -> assert no OPEN driver_shift for this vehicle_id             -- re-check under lock, not trust the unique index alone
   -> assert no non-terminal ride for this driver that blocks a shift change
-  -> insert OPEN driver_shift  pinning  driver_id + vehicle_id + assignment_id
+  -> insert OPEN driver_shift only if the locked window still contains the DB wall time of this write,
+                               pinning  driver_id + vehicle_id + assignment_id
                                         taken from the re-read selection
 ```
 
