@@ -10,6 +10,35 @@ Architecture: Safety & Compliance / Driver Availability / Backend authority / DB
 prerequisite for: Assignment usability (operational half) → Driver Shift Authority → Live
 Shift API → Presence → Dispatcher
 
+## #1261 application correction R1 — admission, writers and readiness
+
+The following refinements govern the composed selection/shift services; they neither activate
+an HTTP/Ops endpoint nor change the block or shift state machines.
+
+- A new selection, switch or shift needs both an authoritative `UNBLOCKED` read and a
+  currently entitled assignment. Lock driver → assignment → vehicle; keep those locks through
+  the mutation. Check the locked assignment's `ACTIVE` status and half-open PostgreSQL range
+  `[starts_at, ends_at)` **after** the vehicle wait. Check the same range again with the
+  database wall clock in the permitting write itself, after the block/occupancy checks.
+  Transaction-start time and a pre-lock boolean are not admission evidence. Before-start,
+  expiry (including equality at the upper bound), archive, confirmed hold or unknown evidence
+  cannot mutate the old selection or create a shift. A same-selection no-op grants no work.
+- Serialize competing driver decisions on the stable user row with `FOR NO KEY UPDATE`.
+  This still excludes another driver decision but is compatible with PostgreSQL's implicit
+  `KEY SHARE` on an authorized human apply/lift actor's FK, even when that actor is the driver.
+  Block writers still lock the vehicle first; lift locks its one hold next.
+- A retry of apply must first authorize the exact action/vehicle/reason. For an existing
+  active hold of that reason return its canonical ID without updating audit fields. A lift
+  still requires independent authority for that ID; re-apply after a lift gets a new ID.
+- A structurally complete ledger is not sufficient for readiness. The effective application
+  role must have schema usage and SELECT on the resolver's vehicle and status columns (or
+  table-level SELECT). RLS on the ledger remains unsupported. A failed gate means non-ready,
+  not a request for write privileges.
+- Review the standalone 0008 migration/schema prerequisite with division 20 **before** the
+  consuming application. Apply and verify 0008 and effective read access before rolling out
+  any version requiring them, only under a deployment permit. Roll back the application to
+  the previous fail-closed version without dropping the ledger, history, selections or shifts.
+
 ## Why this slice exists
 
 This contract was prepared audit-first from exact
