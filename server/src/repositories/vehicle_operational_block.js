@@ -21,6 +21,15 @@ export async function insertActiveBlock(client, { vehicleId, blockReason, reason
   return rows[0] ?? null;
 }
 
+// Used only after an authorized same-reason INSERT did nothing. The vehicle lock
+// still excludes another apply/lift; no dummy UPDATE of the existing audit row.
+export async function findActiveBlockIdForReason(client, vehicleId, blockReason) {
+  const { rows } = await client.query(
+    `SELECT id FROM public.vehicle_operational_block
+      WHERE vehicle_id = $1 AND block_reason = $2 AND status = 'ACTIVE'`, [vehicleId, blockReason]);
+  return rows[0]?.id ?? null;
+}
+
 // Unlocked discovery only. The block identity, vehicle and reason are immutable.
 export async function findBlockIdentity(client, blockId) {
   const { rows } = await client.query(

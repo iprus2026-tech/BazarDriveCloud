@@ -80,7 +80,9 @@ test('independent holds: concurrent applies, duplicate, domain-scoped lift and r
     applyVehicleBlock(db, { vehicleId, blockReason: 'REGULATORY_HOLD' }, regulator),
   ]);
   assert.deepEqual([a.code, b.code].sort(), ['ALREADY_BLOCKED_FOR_REASON', 'APPLIED']);
-  const first = a.blockId ?? b.blockId;
+  assert.ok(a.blockId);
+  assert.equal(a.blockId, b.blockId);
+  const first = a.blockId;
   assert.equal(other.code, 'APPLIED');
   assert.equal(await readState(db, vehicleId), 'BLOCKED');
   const lift = { blockId: other.blockId, blockReason: 'SAFETY_HOLD', liftedByUserId: driverId };
@@ -99,6 +101,21 @@ test('independent holds: concurrent applies, duplicate, domain-scoped lift and r
   assert.equal(rows.length, 3);
   assert.equal(rows.filter(row => row.status === 'ACTIVE').length, 1);
   assert.ok(rows.every(row => row.applied_by_user_id === null && row.applied_by_service_id));
+});
+
+test('lost apply reply: only an authorized retry recovers the ID without rewriting the hold', dbTest, async t => {
+  const { db, vehicleId } = await fixture(t);
+  const cmd = { vehicleId, blockReason: 'SAFETY_HOLD', reasonNote: 'initial' };
+  await applyVehicleBlock(db, cmd, safety); // the caller did not retain this reply
+  const rows = async () => (await db.query('SELECT * FROM vehicle_operational_block WHERE vehicle_id=$1', [vehicleId])).rows;
+  const before = await rows();
+  assert.equal(before.length, 1);
+  assert.deepEqual(await applyVehicleBlock(db, cmd, regulator), { ok: false, code: 'BLOCK_AUTHORITY_REQUIRED' });
+  const retry = await applyVehicleBlock(db, { ...cmd, reasonNote: 'retry' }, safety);
+  assert.deepEqual(retry, { ok: true, code: 'ALREADY_BLOCKED_FOR_REASON', blockId: before[0].id });
+  assert.deepEqual(await rows(), before);
+  assert.equal((await liftVehicleBlock(db, { blockId: retry.blockId }, safety)).code, 'LIFTED');
+  assert.equal((await rows())[0].status, 'LIFTED');
 });
 
 test('composed Backend: selection, switch and shift-open consume the locked vehicle, never a supplied verdict', dbTest, async t => {

@@ -1,6 +1,6 @@
 import { lockVehicleById } from '../../repositories/vehicles.js';
 import {
-  existsActiveBlockForVehicle, findBlockIdentity, insertActiveBlock, liftBlockById, lockActiveBlockRow,
+  existsActiveBlockForVehicle, findActiveBlockIdForReason, findBlockIdentity, insertActiveBlock, liftBlockById, lockActiveBlockRow,
 } from '../../repositories/vehicle_operational_block.js';
 
 // Called with the vehicle already locked by selection/shift-open. Do not start a transaction
@@ -34,7 +34,10 @@ export async function applyVehicleBlock(db, { vehicleId, blockReason, reasonNote
     const actor = await authorizedActor(resolveAuthorizedActor, client, { action: 'APPLY', vehicleId, blockReason });
     if (!actor) return { ok: false, code: 'BLOCK_AUTHORITY_REQUIRED' };
     const block = await insertActiveBlock(client, { vehicleId, blockReason, reasonNote, actor });
-    return block ? { ok: true, code: 'APPLIED', blockId: block.id } : { ok: true, code: 'ALREADY_BLOCKED_FOR_REASON' };
+    if (block) return { ok: true, code: 'APPLIED', blockId: block.id };
+    const blockId = await findActiveBlockIdForReason(client, vehicleId, blockReason);
+    if (!blockId) return { ok: false, code: 'BLOCK_STATE_UNKNOWN' };
+    return { ok: true, code: 'ALREADY_BLOCKED_FOR_REASON', blockId };
   });
 }
 
