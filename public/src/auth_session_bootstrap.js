@@ -1,5 +1,5 @@
 // Boot identity, verified-login handoff and detach leases. Transport stays external.
-import { isBackendEnabled } from './api_config.js';
+import { getApiBase, isBackendEnabled } from './api_config.js';
 import { getAuthToken, getAuthUserId, getAuthPhone, setAuth, clearAuth, pinAuthTabUser,
   detachRejectedAuth, isAuthTabRejected, getAuthOwnerVersion, isAuthCandidate, commitAuthCandidate,
   adoptConfirmedAuth,
@@ -86,6 +86,22 @@ export function createAuthSessionBootstrap({
     onRejectedSession();
     publish('ANONYMOUS');
     return snapshot;
+  }
+
+  // An authenticated operation got a definitive 401. Invalidate only the
+  // credential that made it, never a later login or another tab's record.
+  function rejectCurrentSession({ token, userId, sessionId, ownerVersion }) {
+    if (!token || !userId || !sessionId || token !== readToken() || userId !== readUserId()
+        || ownerVersion !== readOwnerVersion()
+        || (snapshot.user && snapshot.user.sessionId !== sessionId)) return false;
+    ++sequence;
+    ++loginSequence;
+    ++loginAttemptSequence;
+    active?.cancel();
+    active = null;
+    handoff = null;
+    detachRejectedSession(); // fail-closed also if persisting the tab's detach fails
+    return true;
   }
 
   function retainRemovalOwnership({ token, userId, phone, ownsUI, expectedRole }) {
@@ -508,6 +524,7 @@ export function createAuthSessionBootstrap({
     const token = readToken();
     const userId = readUserId();
     const ownerVersion = readOwnerVersion();
+    const apiBase = getApiBase();
     const candidate = authCandidate();
     if (expected && !ownsCredential(expected)) {
       return fail('AUTH_IDENTITY_MISMATCH');
@@ -536,11 +553,13 @@ export function createAuthSessionBootstrap({
       });
       const request = Promise.resolve().then(() => {
         if (ownSequence !== sequence) return { kind: 'cancelled' };
+        if (apiBase !== getApiBase()) return { kind: 'base-changed' };
         return Promise.resolve(requestSession({ signal: abort.signal }))
           .then((payload) => ({ kind: 'response', payload }));
       }).catch((error) => ({ kind: 'error', error }));
       const result = await Promise.race([request, cancelled, timeout]);
       if (ownSequence !== sequence || result.kind === 'cancelled') return snapshot;
+      if (result.kind === 'base-changed' || apiBase !== getApiBase()) return fail('AUTH_IDENTITY_MISMATCH');
       // This response rejects the captured request, even if shared auth changed
       // while it was in flight. Detach this tab without touching that record.
       if (result.kind === 'response' && result.payload?.user === null) return detachRejectedSession();
@@ -631,7 +650,7 @@ export function createAuthSessionBootstrap({
   return Object.freeze({
     getSnapshot: () => snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    reconcile, beginLogin, resumeLogin, roleConfirmed, passengerConfirmed, finishLogin, adoptRole,
+    reconcile, beginLogin, resumeLogin, roleConfirmed, passengerConfirmed, finishLogin, adoptRole, rejectCurrentSession,
     isLoginDetached, recoveryConfirmed, recoveryProjection, rebindRecoveryOwner,
     retainAuthenticatedCleanupOwner, resumableLogin, finishRecovery,
     markLoginStale, abandonLogin, enterGuest, adoptAnonymousAfterExternalLogout,

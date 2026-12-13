@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomInt } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { buildApp } from '../src/server.js';
 import { submitDriverEnrollment, decideDriverEnrollment } from '../src/services/driver-enrollment/decisions.js';
 import { lockLiveSessionById } from '../src/repositories/sessions.js';
@@ -119,7 +120,7 @@ test('Postgres: own name round trip, retries, concurrent updates, grants, expiry
     const concurrent = await Promise.all([save(passenger, name), save(passenger, boundary)]);
     assert.ok(concurrent.every(r => r.statusCode === 200));
     const winner = (await read(passenger)).profileName;
-    assert.ok(concurrent.some(r => r.json().profileName.displayName === winner.displayName));
+    assert.ok(concurrent.some(r => isDeepStrictEqual(r.json().profileName, winner)), 'one complete pair won, not a mixture');
     await save(passenger, name);
     assert.equal((await read(passenger)).profileName.lastName, null);
 

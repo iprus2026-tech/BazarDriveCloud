@@ -6,7 +6,7 @@ import { getTelegramLaunch } from './telegram_launch.js';
 import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
-import { user, projectSessionName } from './state.js';
+import { user, projectSessionName, clearNameDraft } from './state.js';
 import { initSwUpdate } from './sw-update.js';
 import { initFavoriteRoutes } from './favorite_routes.js';
 import { initGlobalErrorOverlay } from './app_error_overlay.js';
@@ -14,7 +14,9 @@ import { initAppConnectionStatus } from './app_connection_status.js';
 import { getSmokeRole, resolveRole, clearSmokeRole } from './smoke_role.js';
 import { isBackendEnabled } from './api_config.js';
 import { createAuthSessionBootstrap, sessionRouteAdmission } from './auth_session_bootstrap.js';
-import { AUTH_STORAGE_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth } from './auth_token.js';
+import {
+  AUTH_STORAGE_KEY, CONFIRMED_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth, authOwnerAfterStorageEvent,
+} from './auth_token.js';
 import { setLocalLogoutObserver, resetLocalSession, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
 import { createAuthLogout } from './auth_logout.js';
 import { putSessionActiveRole } from './api_client.js';
@@ -92,6 +94,14 @@ register('/onboarding', (context) => {
   },
   resumeLogin: () => bootSession.resumeLogin(),
   currentUser: () => bootSession.getSnapshot().user,
+  rejectCurrentSession(credential) {
+    if (!context.isCurrent()) return false;
+    const previous = onboardingHandoffOwner;
+    onboardingHandoffOwner = context; // keep the caller mounted while it opens the OTP step
+    if (bootSession.rejectCurrentSession(credential)) return true;
+    onboardingHandoffOwner = previous;
+    return false;
+  },
   adoptRole: role => bootSession.adoptRole(role),
   roleConfirmed: role => bootSession.roleConfirmed(role),
   passengerConfirmed: () => bootSession.passengerConfirmed(),
@@ -312,7 +322,10 @@ const onboardingDetach = createAuthLogout({
 setLocalLogoutObserver(() => !isBackendEnabled()
   || bootSession.adoptAnonymousAfterExternalLogout());
 window.addEventListener('storage', (event) => {
-  if (event.key !== AUTH_STORAGE_KEY) return;
+  if (event.key !== AUTH_STORAGE_KEY && event.key !== CONFIRMED_KEY && event.key !== null) return;
+  const nextOwner = authOwnerAfterStorageEvent(event);
+  if (nextOwner !== undefined) clearNameDraft({ exceptUserId: nextOwner });
+  if (event.key === CONFIRMED_KEY || (event.key === null && nextOwner !== null)) return;
   // Legacy tabs keep their actor pin; rejected-tab logins also pin the opaque
   // write version. Even same-actor replacement must not adopt another write.
   if ((!getAuthToken() || !getAuthUserId())
@@ -320,7 +333,10 @@ window.addEventListener('storage', (event) => {
   // A verified wizard may keep its own draft mounted during reconciliation,
   // but must not keep showing it after another tab removes/replaces the actor.
   const before = bootSession.getSnapshot();
-  if (before.state === 'AUTHENTICATED' && before.user.userId !== getAuthUserId()) onboardingHandoffOwner = null;
+  if ((before.state === 'AUTHENTICATED' && before.user.userId !== getAuthUserId())
+      || (bootSession.hasUncommittedLogin() && !getAuthUserId())) {
+    onboardingHandoffOwner = null;
+  }
   void bootSession.reconcile();
 });
 setScreenChromeMount(mountDriverRideReturn);

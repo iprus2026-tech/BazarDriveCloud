@@ -16,7 +16,7 @@ const REJECTED_PROJECTION_KEY = 'bazardrive.auth.rejected_projection.v1';
 // The ownerVersion of the last record the server confirmed (new-tab continuity, see
 // adoptConfirmedAuth). Only a pointer: no credential, no identity. A separate key on purpose — a
 // write to STORAGE_KEY is broadcast to every tab, and confirming must not add a second one.
-const CONFIRMED_KEY = 'bazardrive.auth.confirmed.v1';
+export const CONFIRMED_KEY = 'bazardrive.auth.confirmed.v1';
 const OWNER_VERSION = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function readMarker() {
@@ -62,6 +62,28 @@ function loadRaw() {
   // A readable but malformed record may be cleared. A failed storage read
   // must propagate so cleanup cannot mistake an unread bearer for absence.
   try { return raw ? (JSON.parse(raw) || {}) : {}; } catch { return {}; }
+}
+
+// Only for discarding tab-local data, never for adopting a credential.
+// Pinned getters may return null for a SAME-account rotation. Compare the
+// event with current storage so a queued logout cannot erase a newer draft.
+export function authOwnerAfterStorageEvent(event) {
+  try {
+    if (event.storageArea && event.storageArea !== localStorage) return undefined;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const confirmation = event.key === CONFIRMED_KEY;
+    if (!confirmation && raw !== event.newValue) return undefined;
+    if (raw === null) return confirmation ? undefined : null;
+    const record = JSON.parse(raw);
+    if (typeof record?.userId !== 'string' || !record.userId.trim()
+        || typeof record.token !== 'string' || !record.token.trim()) return undefined;
+    // Legacy writes have no confirmation pointer. For versioned credentials,
+    // a candidate write alone (its verification may still fail) is not proof.
+    if (!Object.hasOwn(record, 'ownerVersion')) return confirmation ? undefined : record.userId;
+    if ((!confirmation || record.ownerVersion === event.newValue) && OWNER_VERSION.test(record.ownerVersion)
+        && confirmedVersion() === record.ownerVersion) return record.userId;
+  } catch { /* An unreadable record is not a confirmed account change. */ }
+  return undefined;
 }
 
 function recordOwned(record) {

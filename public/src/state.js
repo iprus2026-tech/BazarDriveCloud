@@ -5,19 +5,31 @@ const KEY = 'bazardrive.user.v1';
 const NAME_DRAFT_KEY = 'bazardrive.profile_name_draft.v1';
 const unnamed = Object.freeze({ firstName: null, lastName: null, displayName: null });
 let sessionName = null;
+let memoryNameDraft = null; // fallback if a tab cannot persist the draft
 
 // Unlike the demo store, the backend name is memory-only and bound to the
 // confirmed actor. A tab with an absent/replaced bearer cannot read its projection.
 export function projectSessionName(owner, name) {
   const token = getSessionToken();
   if (token && owner?.userId && owner.userId === getAuthUserId()) {
-    sessionName = { userId: owner.userId, base: getApiBase(), token, name: name ?? unnamed };
+    sessionName = { userId: owner.userId, sessionId: owner.sessionId, base: getApiBase(), token, name: name ?? unnamed };
   }
+}
+
+function currentSessionName() {
+  if (!sessionName || sessionName.base !== getApiBase() || sessionName.userId !== getAuthUserId()
+      || sessionName.token !== getSessionToken()) return null;
+  return sessionName;
+}
+
+export function ownsProfileName(owner) {
+  const current = currentSessionName();
+  return !!current && current.userId === owner?.userId && current.sessionId === owner.sessionId;
 }
 
 export function readNameDraft(userId) {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(NAME_DRAFT_KEY));
+    const saved = memoryNameDraft ?? JSON.parse(sessionStorage.getItem(NAME_DRAFT_KEY));
     if (userId && saved?.userId === userId && saved.base === getApiBase()
         && typeof saved.firstName === 'string' && typeof saved.lastName === 'string') {
       return { firstName: saved.firstName, lastName: saved.lastName };
@@ -28,12 +40,16 @@ export function readNameDraft(userId) {
 
 export function keepNameDraft(userId, { firstName, lastName }) {
   if (!userId || userId !== getAuthUserId()) return;
-  try { sessionStorage.setItem(NAME_DRAFT_KEY, JSON.stringify({ userId, base: getApiBase(), firstName, lastName })); }
-  catch { /* Keep the editable in-memory draft. */ }
+  const record = { userId, base: getApiBase(), firstName, lastName };
+  try {
+    sessionStorage.setItem(NAME_DRAFT_KEY, JSON.stringify(record));
+    memoryNameDraft = null;
+  } catch { memoryNameDraft = record; }
 }
 
 export function clearNameDraft({ exceptUserId } = {}) {
   if (exceptUserId && readNameDraft(exceptUserId)) return;
+  memoryNameDraft = null;
   try { sessionStorage.removeItem(NAME_DRAFT_KEY); } catch { /* Always owner-checked on read. */ }
 }
 
@@ -377,9 +393,7 @@ export const user = {
   get() {
     const account = { ...load() };
     if (isBackendEnabled()) {
-      const current = sessionName && sessionName.base === getApiBase()
-        && sessionName.userId === getAuthUserId() && sessionName.token === getSessionToken();
-      Object.assign(account, current ? sessionName.name : unnamed);
+      Object.assign(account, currentSessionName()?.name ?? unnamed);
       delete account.name; // legacy alias used by older order/offer display fallbacks
     }
     return account;

@@ -76,8 +76,9 @@ async function apiFetchCore(path, {
     throw new ApiError({ status: 0, code: 'NETWORK', retryable: true, message: err && err.message });
   }
 
-  const payload = await readBody(res);
   if (!res.ok) {
+    // The status (especially a definitive 401) survives loss of the error body.
+    const payload = await readBody(res).catch(() => null);
     throw new ApiError({
       status: res.status,
       code: (payload && payload.code) || `HTTP_${res.status}`,
@@ -90,7 +91,7 @@ async function apiFetchCore(path, {
   if (expectedStatus !== undefined && res.status !== expectedStatus) {
     throw new ApiError({ status: res.status, code: 'SESSION_PROTOCOL', retryable: true });
   }
-  return payload;
+  return readBody(res);
 }
 
 // Public product requests never accept a caller-supplied bearer override.

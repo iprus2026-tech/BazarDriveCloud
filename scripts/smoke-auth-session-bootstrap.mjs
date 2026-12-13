@@ -188,7 +188,7 @@ function installDOM({ parseIds = false, parseMarkup = false } = {}) {
 async function authStorageSyncCase(name) {
   const dom = installDOM({ parseMarkup: true });
   const { register } = await import('../public/src/router.js');
-  const { user } = await import('../public/src/state.js');
+  const { user, keepNameDraft, readNameDraft } = await import('../public/src/state.js');
   const auth = await import('../public/src/auth_token.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger',
     phoneVerified: true, firstName: 'Current passenger' });
@@ -210,6 +210,9 @@ async function authStorageSyncCase(name) {
   await import('../public/src/app.js');
   await flush();
   assert.equal(products, 1);
+  keepNameDraft('a', { firstName: 'Черновик', lastName: '' });
+  const ownDraft = sessionStorage.getItem(nameDraftKey);
+  assert.ok(ownDraft);
   const route = location.hash;
   const sameActor = name === 'same-actor';
   let next = name === 'logout' ? null : JSON.stringify({
@@ -250,16 +253,33 @@ async function authStorageSyncCase(name) {
     next = localStorage.getItem(auth.AUTH_STORAGE_KEY);
     globalThis.sessionStorage = thisTabSession;
     localStorage.setItem = originalSet; localStorage.removeItem = originalRemove;
+  } else if (name === 'foreign-candidate') {
+    const ownerVersion = crypto.randomUUID();
+    next = JSON.stringify({ token: 'new-fixture', userId: 'b', ownerVersion });
+    localStorage.setItem(auth.AUTH_STORAGE_KEY, next);
+    dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: next });
+    await flush();
+    assert.equal(sessionStorage.getItem(nameDraftKey), ownDraft, 'unconfirmed rotation is not a logout');
+    localStorage.setItem(auth.CONFIRMED_KEY, ownerVersion);
+    dom.storageEvent({ key: auth.CONFIRMED_KEY, newValue: ownerVersion });
+    assert.equal(sessionStorage.getItem(nameDraftKey), null, 'the confirmed replacement physically purges the draft');
+    assert.equal(auth.getAuthToken(), null, 'cleanup never adopts a foreign bearer');
+    return;
   } else if (next === null) localStorage.removeItem(auth.AUTH_STORAGE_KEY);
   else localStorage.setItem(auth.AUTH_STORAGE_KEY, next);
   dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: next });
   await flush();
+  const preserve = sameActor || name === 'same-actor-rotation';
+  assert.equal(sessionStorage.getItem(nameDraftKey), preserve ? ownDraft : null,
+    'check actual storage in the receiving tab, not just a filtered read');
+  if (preserve) assert.equal(readNameDraft('a').firstName, 'Черновик');
   if (sameActor) {
     assert.deepEqual(user.get(), { ...profile, firstName: null }, 'unconfirmed replacement cannot reuse the old bearer name');
     assert.equal(dom.elements.app.children[0].dataset.authBootState, 'SESSION_RECONCILING');
-    // A second event during reconciliation must not lose the pinned actor.
-    dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: next });
+    // A queued removal that no longer matches the raw record must not erase the new owner's draft.
+    dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: null });
     await flush();
+    assert.equal(sessionStorage.getItem(nameDraftKey), ownDraft);
     refresh.resolve(session);
     await flush();
     assert.equal(location.hash, route, 'same-account refresh stays on the product route');
@@ -2718,60 +2738,202 @@ async function guestPublicCase(name) {
   console.error = oldError; console.warn = oldWarn;
 }
 
-async function profileNameCase(scenario) {
+// Real app/router, synthetic transport. Each case runs in a fresh process/tab.
+const nameDraftKey = 'bazardrive.profile_name_draft.v1';
+async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
   const dom = installDOM({ parseMarkup: true });
   const { user, readNameDraft } = await import('../public/src/state.js');
   const auth = await import('../public/src/auth_token.js');
-  user.set({ welcomeSeen: true, onboarded: true, role: 'passenger', firstName: 'Legacy unrelated cache' });
-  localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'fixture-a', userId: 'a' }));
+  const router = await import('../public/src/router.js');
+  const phone = '+79990000001';
+  user.set({ welcomeSeen: true, onboarded: !wizard, role, phone, phoneVerified: !wizard, firstName: 'Unrelated cache' });
+  let generation = 0;
+  let stored = legacy ? { firstName: null, lastName: null, displayName: 'Старый <псевдоним>' }
+    : { firstName: 'Марина', lastName: null, displayName: 'Марина' };
+  const writes = [];
+  const node = id => document.getElementById(id);
+  const input = (id, value) => {
+    const field = node(id); assert.ok(field, id); field.value = value;
+    for (const fn of field.handlers.input) fn({ target: field });
+  };
+  const click = async id => { assert.ok(node(id), id); node(id).click(); await flush(); };
+  const token = () => 'name-fixture-' + generation;
+  const session = () => ({ ...userDTO('a'), sessionId: 'name-session-' + generation, activeRole: role, profileName: stored });
+  const fixture = { auth, dom, user, router, phone, writes, node, input, click, readNameDraft, refuse: null };
+  if (!wizard) localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: token(), userId: 'a', phone }));
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
-  location.hash = '#/onboarding?step=name';
-  const saved = { firstName: 'Марина', lastName: null, displayName: 'Марина' };
-  const changed = { firstName: 'Мария', lastName: null, displayName: 'Мария' };
-  const session = { ...userDTO('a'), activeRole: 'passenger', profileName: saved };
-  const pending = deferred();
-  let puts = 0;
+  location.hash = wizard ? '#/onboarding?step=phone' : '#/onboarding?step=name';
   globalThis.fetch = async (url, options) => {
-    if (url.endsWith('/auth/session')) return response({ user: session });
-    assert.ok(url.endsWith('/auth/session/profile-name'));
-    assert.equal(options.headers.Authorization, 'Bearer fixture-a');
-    assert.deepEqual(JSON.parse(options.body), { firstName: 'Мария', lastName: '' });
-    puts++;
-    return pending.promise;
+    if (url.endsWith('/otp/request')) return response({ ok: true, codeLength: 4 });
+    if (url.endsWith('/otp/verify')) {
+      generation++;
+      return response({ token: token(), user: { ...session(), roles: [role] } });
+    }
+    assert.equal(options.headers.Authorization, 'Bearer ' + token());
+    if (url.endsWith('/auth/session')) return response({ user: session() });
+    assert.ok(url.endsWith('/auth/session/profile-name'), url);
+    const payload = JSON.parse(options.body);
+    assert.deepEqual(Object.keys(payload).sort(), ['firstName', 'lastName']);
+    writes.push({ ...payload, generation });
+    if (fixture.refuse) return fixture.refuse();
+    const firstName = payload.firstName.trim(), lastName = payload.lastName.trim() || null;
+    stored = { firstName, lastName, displayName: [firstName, lastName].filter(Boolean).join(' ') };
+    return response({ userId: 'a', sessionId: session().sessionId, profileName: stored });
   };
   await import('../public/src/app.js'); await flush();
-  const node = id => document.getElementById(id);
-  const first = node('ob-firstname');
+  router.setScreenChromeMount(null); // the unrelated driver ride strip polls while a product screen is mounted
+  for (const path of ['/profile', '/feed']) router.register(path, () => new dom.Element('article'));
+  fixture.login = async () => {
+    input('ob-phone-input', phone.slice(-10)); await click('ob-next');
+    input('ob-otp-input', '1234'); await click('ob-next');
+    assert.ok(node('ob-firstname'), 'fresh OTP + session read opens the name step');
+  };
+  fixture.finish = async () => {
+    if (role === 'driver') { await click('ob-next'); await click('ob-skip'); } // car, documents
+    await click('ob-finish');
+    assert.equal(user.get().onboarded, true);
+    assert.equal(user.get().role, role); assert.equal(user.get().phone, phone);
+    assert.equal(location.hash, role === 'driver' ? '#/profile' : '#/feed');
+  };
+  if (wizard) await fixture.login();
+  assert.equal(writes.length, 0, 'loading or login never uploads a name');
+  return fixture;
+}
+
+async function profileNameCase(scenario, role = 'passenger') {
+  const f = await nameFormFixture(role, { legacy: scenario === 'legacy' });
+  const first = f.node('ob-firstname'), last = f.node('ob-lastname');
+  if (scenario === 'legacy') {
+    assert.equal(first.value, ''); assert.equal(last.value, '');
+    assert.ok(f.dom.elements.app.children[0].innerHTML.includes('Текущее имя: Старый &lt;псевдоним&gt;'));
+    f.input('ob-firstname', 'Правка'); f.input('ob-firstname', ''); // edited back to unchanged
+    await f.click('ob-next');
+    assert.equal(location.hash, '#/profile'); assert.equal(f.writes.length, 0);
+    assert.equal(f.user.get().displayName, 'Старый <псевдоним>');
+    f.router.go('/onboarding?step=name'); await flush();
+    f.input('ob-lastname', 'Фамилия'); await f.click('ob-next');
+    assert.match(f.node('ob-err').textContent, /Введите имя/); assert.equal(f.writes.length, 0);
+    f.input('ob-firstname', 'Новое'); await f.click('ob-next');
+    assert.equal(f.user.get().displayName, 'Новое Фамилия'); assert.equal(f.writes.length, 1);
+    return;
+  }
+  if (scenario === 'autofill') {
+    last.value = 'Из браузера';
+    f.input('ob-firstname', 'Введено');
+    assert.equal(f.readNameDraft('a').lastName, '', 'the other silently filled field is not an edit');
+    await f.click('ob-next'); assert.equal(f.writes.length, 0);
+    assert.equal(f.node('ob-next').textContent, 'Сохранить');
+    assert.equal(f.node('ob-skip').textContent, 'Оставить без изменений');
+    await f.click('ob-skip');
+    assert.equal(f.user.get().displayName, 'Марина'); assert.equal(f.writes.length, 0);
+    assert.equal(location.hash, '#/profile');
+    return;
+  }
   assert.equal(first.value, 'Марина');
-  assert.equal(puts, 0, 'legacy cache is never uploaded');
-  first.value = 'Мария';
-  for (const fn of first.handlers.input) fn();
-  const button = node('ob-next');
+  f.input('ob-firstname', 'Мария');
+  const pending = deferred();
+  f.refuse = () => pending.promise;
+  const button = f.node('ob-next');
   button.click(); button.click(); await flush();
-  assert.equal(puts, 1, 'one in-flight write');
-  assert.equal(user.get().firstName, 'Марина');
-  assert.equal(readNameDraft('a').firstName, 'Мария');
-  assert.equal(readNameDraft('b'), null);
+  assert.equal(f.writes.length, 1, 'one in-flight write');
+  assert.equal(f.user.get().firstName, 'Марина');
+  assert.equal(f.readNameDraft('a').firstName, 'Мария');
+  assert.equal(f.readNameDraft('b'), null);
   if (scenario === 'late-account-change') {
     const newAuth = JSON.stringify({ token: 'fixture-b', userId: 'b' });
-    localStorage.setItem(auth.AUTH_STORAGE_KEY, newAuth);
-    dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: newAuth });
+    localStorage.setItem(f.auth.AUTH_STORAGE_KEY, newAuth);
+    f.dom.storageEvent({ key: f.auth.AUTH_STORAGE_KEY, newValue: newAuth });
     await flush();
-    assert.notEqual(node('ob-firstname'), first, 'foreign credential detaches the old name form');
-    pending.resolve(response({ userId: 'a', sessionId: session.sessionId, profileName: changed }));
-    await flush();
-    assert.equal(user.get().firstName, null);
-    assert.equal(puts, 1, 'stale acknowledgement never writes as the new actor');
+    assert.notEqual(f.node('ob-firstname'), first);
+    assert.equal(sessionStorage.getItem(nameDraftKey), null, 'physical deletion in the receiving tab');
+    pending.resolve(response({ code: 'UNAUTHENTICATED' }, 401)); await flush();
+    assert.equal(localStorage.getItem(f.auth.AUTH_STORAGE_KEY), newAuth, 'late 401 must not detach replacement');
+    assert.equal(f.user.get().firstName, null);
+    return;
+  }
+  if (scenario === 'late-backend-change') {
+    globalThis.__BD_API_BASE__ = 'https://other.invalid';
+    assert.equal(f.readNameDraft('a'), null);
+    const before = sessionStorage.getItem(nameDraftKey);
+    pending.resolve(response({ userId: 'a', sessionId: 'name-session-0',
+      profileName: { firstName: 'Мария', lastName: null, displayName: 'Мария' } })); await flush();
+    assert.equal(f.user.get().firstName, null); assert.equal(sessionStorage.getItem(nameDraftKey), before);
+    button.click(); await flush(); assert.equal(f.writes.length, 1, 'no PUT to the other backend');
+    return;
+  }
+  if (scenario === 'network') pending.reject(Error('offline'));
+  if (scenario === 'wrong-owner' || scenario === 'wrong-name') {
+    const name = scenario === 'wrong-name' ? 'Не то имя' : 'Мария';
+    pending.resolve(response({ userId: scenario === 'wrong-owner' ? 'b' : 'a', sessionId: 'name-session-0',
+      profileName: { firstName: name, lastName: null, displayName: name } }));
+  }
+  const refusals = { expired: 401, forbidden: 403, unsupported: 404, format: 400, large: 413, unavailable: 503 };
+  if (scenario in refusals) pending.resolve(response({ code: scenario === 'forbidden' ? 'PHONE_NOT_VERIFIED' : 'REFUSED' }, refusals[scenario]));
+  await flush();
+  if (scenario === 'expired') {
+    assert.ok(f.node('ob-phone-input')); assert.equal(f.node('ob-skip'), null);
+    assert.equal(f.auth.getAuthToken(), null); assert.equal(f.user.get().firstName, null);
+    assert.match(f.node('ob-err').textContent, /Сессия истекла/);
+    assert.equal(f.readNameDraft('a').firstName, 'Мария');
+    f.refuse = null; await f.login(); assert.equal(f.node('ob-firstname').value, 'Мария');
+    await f.click('ob-next'); await f.finish();
+    assert.equal(f.user.get().firstName, 'Мария'); return;
+  }
+  const message = { network: /по сети/, 'wrong-owner': /корректное подтверждение/, 'wrong-name': /корректное подтверждение/,
+    forbidden: /подтверждённый телефон/, unsupported: /версия сервера/, format: /формат/, large: /КиБ/, unavailable: /временно недоступен/ };
+  assert.match(f.node('ob-err').textContent, message[scenario]);
+  assert.equal(f.node('ob-firstname'), first); assert.equal(first.value, 'Мария');
+  assert.equal(f.user.get().firstName, 'Марина'); assert.equal(f.readNameDraft('a').firstName, 'Мария');
+  assert.ok(f.auth.getAuthToken());
+  if (scenario === 'forbidden' || scenario === 'unsupported') {
+    f.input('ob-lastname', 'Тест'); assert.ok(button.disabled); button.click();
+    await f.click('ob-skip'); assert.equal(f.writes.length, 1); assert.equal(location.hash, '#/profile'); return;
+  }
+  if (scenario === 'format' || scenario === 'large') {
+    assert.ok(button.disabled); button.click(); assert.equal(f.writes.length, 1);
+    f.input('ob-firstname', 'Мария Тест');
+  }
+  assert.equal(button.disabled, false);
+  f.refuse = null; await f.click('ob-next');
+  assert.equal(f.writes.length, 2); assert.equal(location.hash, '#/profile');
+  assert.equal(f.user.get().firstName, f.writes[1].firstName);
+  assert.equal(sessionStorage.getItem(nameDraftKey), null); assert.equal(f.user.get().role, role);
+  assert.equal(f.user.get().phone, f.phone);
+}
+
+async function nameWizardCase(scenario, role) {
+  const f = await nameFormFixture(role, { wizard: true });
+  if (scenario === 'expired') {
+    const oldSkip = f.node('ob-skip');
+    f.input('ob-firstname', 'Новый');
+    // HTTP status is authoritative even when the response body is lost in transit.
+    f.refuse = () => ({ ok: false, status: 401, text: async () => { throw Error('truncated'); } });
+    await f.click('ob-next');
+    oldSkip.click(); await flush();
+    assert.ok(f.node('ob-phone-input')); assert.equal(f.node('ob-skip'), null); assert.equal(f.node('ob-finish'), null);
+    assert.equal(f.user.get().onboarded, false); assert.equal(f.auth.getAuthToken(), null);
+    assert.equal(f.user.get().firstName, null); assert.equal(f.readNameDraft('a').firstName, 'Новый');
+    f.refuse = null; await f.login();
+    assert.equal(f.node('ob-firstname').value, 'Новый'); assert.equal(f.user.get().firstName, 'Марина');
+    assert.equal(f.writes.length, 1, 'recovery does not send the draft');
+    await f.click('ob-next'); assert.deepEqual(f.writes.map(w => w.generation), [1, 2]); await f.finish();
+    assert.equal(f.user.get().firstName, 'Новый');
   } else {
-    if (scenario === 'network') pending.reject(Error('offline'));
-    if (scenario === 'expired') pending.resolve(response({ code: 'UNAUTHENTICATED' }, 401));
-    if (scenario === 'wrong-owner') pending.resolve(response({ userId: 'b', sessionId: session.sessionId, profileName: changed }));
-    if (scenario === 'wrong-name') pending.resolve(response({ userId: 'a', sessionId: session.sessionId, profileName: saved }));
-    await flush();
-    assert.equal(node('ob-firstname'), first);
-    assert.equal(first.value, 'Мария'); assert.equal(user.get().firstName, 'Марина');
-    assert.equal(button.disabled, false); assert.ok(node('ob-err').textContent);
-    assert.equal(node('ob-name-login').hidden, scenario !== 'expired');
+    const first = f.node('ob-firstname'), last = f.node('ob-lastname');
+    first.value = 'Подстановка'; last.value = 'Фамилия'; // browser fill with NO input event
+    await f.click('ob-next');
+    assert.equal(f.writes.length, 0); assert.equal(sessionStorage.getItem(nameDraftKey), null);
+    assert.equal(f.node('ob-next').textContent, 'Сохранить'); assert.equal(f.node('ob-skip').textContent, 'Оставить без изменений');
+    assert.equal(f.node('ob-firstname').value, 'Подстановка'); assert.equal(f.node('ob-lastname').value, 'Фамилия');
+    if (scenario === 'autofill-save') {
+      first.value = 'Уточнено'; await f.click('ob-next'); // even a second silent change needs consent
+      assert.equal(f.writes.length, 0); await f.click('ob-next');
+      assert.deepEqual(f.writes, [{ firstName: 'Уточнено', lastName: 'Фамилия', generation: 1 }]);
+      assert.equal(f.user.get().displayName, 'Уточнено Фамилия');
+    } else {
+      await f.click('ob-skip'); assert.equal(f.writes.length, 0); assert.equal(f.user.get().displayName, 'Марина');
+    }
+    await f.finish();
   }
 }
 
@@ -3397,7 +3559,9 @@ if (process.argv[2] === '--onboarding-detach-case') {
   await repairHandoffCase(process.argv[3]);
   console.log('PASS actual app OTP/retry repair: ' + process.argv[3]);
 } else if (process.argv[2] === '--profile-name-case') {
-  await profileNameCase(process.argv[3]);
+  await profileNameCase(process.argv[3], process.argv[4]);
+} else if (process.argv[2] === '--name-wizard-case') {
+  await nameWizardCase(process.argv[3], process.argv[4]);
 } else if (process.argv[2] === '--login-handoff-case') {
   await loginHandoffCase(process.argv[3]);
   console.log('PASS actual app/onboarding handoff — ' + process.argv[3]);
@@ -3472,6 +3636,34 @@ if (process.argv[2] === '--onboarding-detach-case') {
   const fixture = overrides => create({ backendEnabled: () => true,
     detachAuth: () => true, tabRejected: () => false,
     readToken: () => 'fixture-token', requestSession: async () => ({ user: userDTO() }), ...overrides });
+
+  await check('current name 401 invalidates the OTP handoff and fences a pending authoritative GET', async () => {
+    let token = null, pending = null;
+    const owner = { ...userDTO('a'), activeRole: 'passenger' };
+    const c = fixture({
+      readToken: () => token, readUserId: () => token ? 'a' : null,
+      writeAuth: next => { token = next.token; return true; },
+      detachAuth: () => { token = null; return true; },
+      requestSession: () => pending ? pending.promise : Promise.resolve({ user: owner }),
+    });
+    assert.ok((await c.beginLogin()({ token: 'current', user: { ...owner, roles: ['passenger'] } })).ok);
+    assert.equal(c.roleConfirmed('passenger'), true);
+    const binding = { token, userId: 'a', sessionId: owner.sessionId, ownerVersion: null };
+    assert.equal(c.rejectCurrentSession({ ...binding, token: 'superseded' }), false);
+    assert.equal(c.rejectCurrentSession({ ...binding, sessionId: 'other-session' }), false);
+    assert.equal(c.getSnapshot().state, 'AUTHENTICATED');
+    pending = deferred();
+    const lateRead = c.reconcile();
+    await flush();
+    assert.equal(c.rejectCurrentSession(binding), true);
+    pending.resolve({ user: owner });
+    await lateRead;
+    assert.equal(c.getSnapshot().state, 'ANONYMOUS');
+    assert.equal(admit(c.getSnapshot(), '/driver-map'), '/onboarding');
+    assert.equal(c.roleConfirmed('passenger'), false);
+    assert.equal(c.finishLogin(), false);
+    assert.equal(c.hasUncommittedLogin(), false);
+  });
 
   for (const scenario of ['success', 'lookup-failure', 'storage-failure', 'off']) {
     await check('B2-A actual app/Settings logout: ' + scenario, () => {
@@ -4077,7 +4269,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     assert.match(source, /if \(recoveredLogin\) \{[\s\S]*onboardingHandoffOwner = context/);
     assert.match(source, /retainAuthenticatedCleanupOwner\(\(\) => context\.isCurrent\(\)\)[\s\S]*onboardingHandoffOwner = context/);
   });
-  for (const scenario of ['same-actor', 'same-actor-rotation', 'foreign-actor', 'logout']) {
+  for (const scenario of ['same-actor', 'same-actor-rotation', 'foreign-actor', 'foreign-candidate', 'logout']) {
     await check('actual app cross-tab storage: ' + scenario, async () => {
       execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--storage-sync-case', scenario],
         { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
@@ -4523,9 +4715,24 @@ if (process.argv[2] === '--onboarding-detach-case') {
         { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
     });
   }
-  for (const scenario of ['network', 'expired', 'wrong-owner', 'wrong-name', 'late-account-change']) {
+  for (const scenario of ['network', 'expired', 'wrong-owner', 'wrong-name', 'late-account-change',
+    'late-backend-change', 'forbidden', 'unsupported', 'format', 'large', 'unavailable', 'legacy', 'autofill']) {
     await check('own name: ' + scenario, () => {
       execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--profile-name-case', scenario],
+        { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
+    });
+  }
+  for (const role of ['passenger', 'driver']) {
+    for (const scenario of ['expired', 'autofill-keep', 'autofill-save']) {
+      await check(role + ' full name wizard: ' + scenario, () => {
+        execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--name-wizard-case', scenario, role],
+          { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
+      });
+    }
+  }
+  for (const scenario of ['expired', 'network', 'legacy', 'autofill']) {
+    await check('driver name editor: ' + scenario, () => {
+      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--profile-name-case', scenario, 'driver'],
         { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
     });
   }

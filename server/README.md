@@ -96,7 +96,9 @@ does not accept profile fields. Telegram's existing fill-if-empty rule is unchan
 - Read: `GET /api/v1/auth/session` adds `user.profileName: {firstName, lastName, displayName}`
   for the bearer owner only. A component can be null. Existing first/last names are
   displayed together; a legacy display-only name is preserved. An entirely unnamed
-  account gets a neutral UI label, never its phone. Anonymous reads still return `{user:null}`.
+  account gets a neutral UI label, never its phone. A display-only name is shown as
+  such in the editor, not split or copied into the input fields. Leaving the pair
+  unchanged closes/continues without validation or a PUT. Anonymous reads still return `{user:null}`.
 - Write: `PUT /api/v1/auth/session/profile-name`, JSON object containing **exactly**
   `firstName` and `lastName` strings, no query parameters. Reject control characters
   and unpaired surrogates, normalize to NFC, trim and collapse whitespace. Limits
@@ -108,8 +110,22 @@ does not accept profile fields. Telegram's existing fill-if-empty rule is unchan
   normalized pair is a no-op. Success: 200 `{userId, sessionId, profileName}`.
   Invalid request: 400 (body over 4 KiB: 413); absent/expired/revoked session: 401; unverified: 403;
   DB failure: retryable 503. Session and name responses are not HTTP-cacheable.
-- Backend ON: read after login/reload; an explicit edit is a draft until acknowledged
-  for the same owner. Failure keeps a tab-local draft for manual retry. Neither skip,
+- Backend ON: a session read supplies the confirmed name. Typing prepares a draft;
+  a DOM-only change (e.g. autofill) discovered on Continue is a **proposal**, not
+  consent to upload it. Show the proposed pair and offer Save or Keep unchanged.
+  Confirm only a matching 200 acknowledgement for the same account, backend and
+  session. A lost response or invalid acknowledgement leaves the outcome unknown;
+  no automatic retry. A manual retry is a new last-write-wins request.
+- A 401 for the current attempt invalidates this tab's session confirmation and
+  onboarding handoff. Neither Skip, Back nor Finish can complete an authenticated
+  wizard on the old snapshot. Require a fresh login; keep the draft for the same
+  backend/account. A 403 denies the edit, not the session. A 404 indicates an
+  incompatible endpoint; 400 requires correcting the fields, 413 a smaller raw
+  request. Only temporary failures (including network/503) or an unconfirmed save
+  offer an unchanged manual retry.
+- The draft is tab-local. A confirmed external logout or different account removes
+  the receiving tab's draft from sessionStorage; a same-owner credential rotation or
+  transient failure does not. A different backend cannot restore it. Neither skip,
   login, nor a legacy device cache uploads a name. Backend OFF retains local editing.
   Rollback is code-only: older clients ignore the additive read fields; rolling back
   the endpoint leaves saved names intact and new clients must not report a local save.

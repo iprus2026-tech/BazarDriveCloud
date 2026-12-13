@@ -1,11 +1,12 @@
 import {
-  user, REQUIRED_DOCS, shiftMarksFromDocuments, projectSessionName, readNameDraft, keepNameDraft, clearNameDraft,
+  user, REQUIRED_DOCS, shiftMarksFromDocuments, projectSessionName, ownsProfileName, readNameDraft, keepNameDraft,
+  clearNameDraft,
 } from '../state.js';
 import { isPlausiblePlate, VEHICLE_TEXT_MAX } from '../garage.js';
 import { go, consumePendingAction } from '../router.js';
 import { escapeHtml } from '../util.js';
 import { getApiBase, getSessionToken, isBackendEnabled } from '../api_config.js';
-import { getAuthUserId } from '../auth_token.js';
+import { getAuthPhone, getAuthUserId, getAuthOwnerVersion } from '../auth_token.js';
 import { apiFetch, putProfileName, revokeUnacceptedSession } from '../api_client.js';
 import { resetLocalSession } from '../mock_auth.js';
 import { clearSmokeRole } from '../smoke_role.js';
@@ -325,12 +326,39 @@ function renderOTP(draft, step, total) {
   `;
 }
 
-function renderProfile(draft, step, total, nameOnly) {
+function nameSaveFailure(error) {
+  // Only transient or uncertain writes offer a manual retry of the same pair.
+  switch (error.status) {
+    case 403:
+      return { action: 'leave', message: error.code === 'PHONE_NOT_VERIFIED'
+        ? 'Сервер не разрешил менять имя: требуется подтверждённый телефон.'
+        : 'Сервер не разрешил менять имя этого профиля.' };
+    case 404:
+      return { action: 'leave', message: 'Эта версия сервера не поддерживает сохранение имени. Можно продолжить без изменения профиля.' };
+    case 413:
+      return { action: 'edit', message: 'Размер запроса больше 4 КиБ. Сократите введённый текст, включая лишние пробелы.' };
+    case 400:
+    case 422:
+      return { action: 'edit', message: 'Проверьте формат: имя — 1–64 символа, фамилия — до 64, без управляющих символов.' };
+    case 503:
+      return { action: 'retry', message: 'Сервис временно недоступен. Черновик остался в форме; попробуйте позже.' };
+  }
+  if (error.code === 'NETWORK' || error.code === 'ABORTED') {
+    return { action: 'retry', message: 'Нет ответа по сети. Сохранение не подтверждено. Проверьте соединение и повторите попытку.' };
+  }
+  if (error.status >= 400 && error.status < 500) {
+    return { action: 'leave', message: 'Сервер отклонил изменение. Можно выйти из редактора без сохранения.' };
+  }
+  return { action: 'retry', message: 'Не получено корректное подтверждение имени. Проверьте профиль или повторите сохранение вручную.' };
+}
+
+function renderProfile(draft, step, total, nameOnly, displayOnly) {
   return `
     ${renderHeader(true, step, nameOnly ? 1 : total)}
     <div class="ob-scroll">
       <h1 class="ob-title">Ваш профиль</h1>
       <p class="ob-subtitle">Имя в профиле пассажира и водителя</p>
+      ${displayOnly ? `<p class="ob-subtitle" id="ob-current-name">Текущее имя: ${escapeHtml(displayOnly)}</p>` : ''}
       <div class="ob-avatar-wrap" aria-hidden="true">
         <div class="ob-avatar-circle">${SVG_PERSON}</div>
         <div class="ob-avatar-cam">${SVG_CAMERA}</div>
@@ -519,7 +547,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
   const currentUser = user.get();
   const recoveredLogin = auth?.recoveredLogin ?? null;
   const sessionUser = auth?.currentUser?.();
-  const nameOnly = getHashQuery().get('step') === 'name' && currentUser.onboarded === true
+  let nameOnly = getHashQuery().get('step') === 'name' && currentUser.onboarded === true
     && !recoveredLogin && !auth?.hasUncommittedLogin?.()
     && (!isBackendEnabled() || (sessionUser?.userId && sessionUser.userId === getAuthUserId()));
 
@@ -587,7 +615,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     phone: recoveredLogin.phone || currentUser.phone || null,
   } : null;
   let recoveredAuthority = recoveredLogin !== null;
-  let accountSwitchedDuringLogin = false;
+  let expiredOwnerId = null;
   let accountBoundaryResetDuringLogin = false;
   let rebuildProfileAfterVerify = false;
   let detachSubmitting = false;
@@ -688,11 +716,10 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
               clearAccountStateOnForeignDetach: true, nextUserId });
             if (resetOk === false) return false;
             accountBoundaryResetDuringLogin = true;
-            accountSwitchedDuringLogin = accountSwitch === true;
             // Any reset invalidates account-derived values captured before OTP,
             // including legacy local-only profiles with no prior bearer userId.
             clearAccountDerivedDraft();
-            if (accountSwitch) consumePendingAction();
+            if (accountSwitch || (expiredOwnerId && expiredOwnerId !== nextUserId)) consumePendingAction();
             return true;
           },
         });
@@ -772,7 +799,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     passengerIdentity = result.user;
     confirmedAttempt = attempt;
     clearSmokeRole();
-    if (!verifyPhoneOnly && (!currentUser.onboarded || accountSwitchedDuringLogin)) {
+    if (!verifyPhoneOnly && (!currentUser.onboarded || accountBoundaryResetDuringLogin)) {
       user.set({
         welcomeSeen: true,
         onboarded: false,
@@ -992,13 +1019,17 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     if (phoneIdx >= 0) step = phoneIdx;
   }
 
+  function openPhoneStep(message) {
+    invalidateOtpAttempt();
+    recoveredAuthority = false;
+    step = expectedAuthRole() ? steps().indexOf('phone') : 0;
+    render();
+    setStepError(message);
+  }
+
   function returnToAuthVerification() {
     auth?.markLoginStale?.();
-    invalidateOtpAttempt();
-    const phoneIdx = steps().indexOf('phone');
-    if (phoneIdx >= 0) step = phoneIdx;
-    render();
-    setStepError('Учётная запись изменилась. Подтвердите номер ещё раз.');
+    openPhoneStep('Учётная запись изменилась. Подтвердите номер ещё раз.');
   }
 
   // Recheck at each UI commit; the bearer was persisted immediately after verify.
@@ -1168,13 +1199,14 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       case 'phone':   root.innerHTML = renderPhone(draft, step, total);   break;
       case 'otp':     root.innerHTML = renderOTP(draft, step, total);     break;
       case 'profile': {
+        const account = user.get();
         if (isBackendEnabled()) {
-          const account = user.get();
           draft.firstName = account.firstName || '';
           draft.lastName = account.lastName || '';
-          Object.assign(draft, readNameDraft(passengerIdentity?.userId));
+          if (ownsProfileName(passengerIdentity)) Object.assign(draft, readNameDraft(passengerIdentity.userId));
         }
-        root.innerHTML = renderProfile(draft, nameOnly ? 0 : step, total, nameOnly);
+        const displayOnly = !account.firstName && !account.lastName && account.displayName;
+        root.innerHTML = renderProfile(draft, nameOnly ? 0 : step, total, nameOnly, displayOnly);
         break;
       }
       case 'car':     root.innerHTML = renderCar(draft, step, total);     break;
@@ -1195,54 +1227,91 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     const owner = passengerIdentity;
     const token = backend ? getSessionToken() : null;
     const base = backend ? getApiBase() : null;
+    const credential = { token, userId: owner?.userId, sessionId: owner?.sessionId,
+      ownerVersion: backend ? getAuthOwnerVersion() : null };
+    const verifiedPhone = backend ? getAuthPhone() : null;
     const mounted = () => ownsScreen() && root.querySelector('#ob-firstname') === first;
-    const ownsSession = () => token && token === getSessionToken() && base === getApiBase()
-      && owner?.userId === getAuthUserId() && (nameOnly
+    const ownsSession = () => ownsProfileName(owner) && token === getSessionToken() && base === getApiBase()
+      && credential.ownerVersion === getAuthOwnerVersion() && (nameOnly
         ? auth?.currentUser?.()?.sessionId === owner.sessionId : canContinueAuthority());
-    let edited = backend && !!readNameDraft(owner?.userId);
-    let busy = false;
+    const original = backend || editingProfile ? user.get() : {};
+    const changed = () => draft.firstName !== (original.firstName || '') || draft.lastName !== (original.lastName || '');
+    const saveLabel = nameOnly ? 'Сохранить имя' : 'Сохранить имя и продолжить';
     const advance = () => nameOnly ? go('/profile') : next();
-    if (edited) setStepError('Есть несохранённый черновик. Проверьте имя и повторите сохранение.');
-    function onInput() {
-      draft.firstName = backend ? first.value : first.value.trim();
-      draft.lastName = backend ? last.value : last.value.trim();
-      edited = true;
+    let blockedUntil = null;
+    let busy = false;
+    if (backend && changed()) {
+      nextBtn.textContent = saveLabel;
+      setStepError('Есть несохранённый черновик. Проверьте имя перед сохранением.');
+    }
+
+    function onInput(key, value) {
+      if (!mounted() || busy || value === draft[key]) return;
+      // An input event for ONE field is not consent to a silent fill of the other.
+      draft[key] = value;
       if (backend && ownsSession()) {
-        keepNameDraft(owner.userId, draft);
-        nextBtn.textContent = nameOnly ? 'Сохранить имя' : 'Сохранить имя и продолжить';
+        if (changed()) keepNameDraft(owner.userId, draft);
+        else clearNameDraft();
       }
+      if (blockedUntil === 'leave') return;
+      blockedUntil = null;
+      nextBtn.disabled = false;
+      nextBtn.textContent = changed() || nameOnly ? saveLabel : 'Продолжить';
       setStepError('');
     }
-    first.addEventListener('input', onInput);
-    last.addEventListener('input', onInput);
-    skipBtn.addEventListener('click', () => {
+    first.addEventListener('input', () => onInput('firstName', first.value));
+    last.addEventListener('input', () => onInput('lastName', last.value));
+    function reauthenticate() {
       if (!mounted() || busy) return;
-      if (backend && ownsSession()) clearNameDraft();
-      advance();
-    });
-    login.addEventListener('click', () => {
       if (nameOnly) go('/onboarding?step=phone');
       else returnToAuthVerification();
-    });
-    nextBtn.addEventListener('click', async () => {
+    }
+    skipBtn.addEventListener('click', () => {
       if (!mounted() || busy) return;
-      if (first.value !== draft.firstName || last.value !== draft.lastName) onInput();
+      if (backend) {
+        if (!ownsSession()) { reauthenticate(); return; }
+        clearNameDraft();
+      }
+      draft.firstName = original.firstName || '';
+      draft.lastName = original.lastName || '';
+      advance();
+    });
+    login.addEventListener('click', reauthenticate);
+    nextBtn.addEventListener('click', async () => {
+      if (!mounted() || busy || blockedUntil) return;
+      if (backend && !ownsSession()) {
+        setStepError('Вход изменился. Подтвердите его перед сохранением.');
+        login.hidden = false;
+        return;
+      }
+      if (first.value !== draft.firstName || last.value !== draft.lastName) {
+        // Show the proposal in the inputs. Do not persist it or issue a PUT
+        // until a separate click confirms this exact pair, unchanged since now.
+        draft.firstName = first.value;
+        draft.lastName = last.value;
+        nextBtn.textContent = 'Сохранить';
+        skipBtn.textContent = 'Оставить без изменений';
+        setStepError('Поля изменились при автозаполнении. Сохранить показанные имя и фамилию?');
+        return;
+      }
+      if (!changed()) {
+        if (backend) clearNameDraft();
+        advance(); // including a legacy display-only name: no split, validation or write
+        return;
+      }
       if (!backend) {
+        draft.firstName = draft.firstName.trim();
+        draft.lastName = draft.lastName.trim();
         if (nameOnly) user.set({ firstName: draft.firstName, lastName: draft.lastName,
           displayName: [draft.firstName, draft.lastName].filter(Boolean).join(' ') || 'Пользователь' });
         advance();
         return;
       }
-      if (!ownsSession()) {
-        setStepError('Вход изменился. Подтвердите его перед сохранением.');
-        login.hidden = false;
-        return;
-      }
-      if (!draft.firstName.trim() && (edited || nameOnly)) {
+      keepNameDraft(owner.userId, draft);
+      if (!draft.firstName.trim()) {
         setStepError('Введите имя. Чтобы оставить профиль без изменений, не сохраняйте черновик.');
         return;
       }
-      if (!edited) { advance(); return; } // never upload a cached/default/untouched name
       busy = true;
       const controls = [first, last, nextBtn, skipBtn, backBtn];
       for (const control of controls) control.disabled = true;
@@ -1250,20 +1319,41 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       try {
         const saved = await putProfileName(draft, owner);
         if (!mounted()) return;
-        if (!ownsSession()) throw Object.assign(new Error(), { status: 401 });
+        if (!ownsSession()) {
+          setStepError('Вход изменился. Подтверждение имени не применено.');
+          login.hidden = false;
+          return;
+        }
         projectSessionName(owner, saved);
         clearNameDraft();
         advance();
       } catch (error) {
         if (!mounted()) return;
-        nextBtn.textContent = 'Повторить сохранение';
-        login.hidden = error.status !== 401 && error.status !== 403 && ownsSession();
-        setStepError(!login.hidden ? 'Имя не подтверждено. Войдите снова в тот же аккаунт.'
-          : [400, 413].includes(error.status) ? 'Проверьте имя (1–64 символа) и фамилию (до 64), без управляющих символов.'
-          : 'Сервер не подтвердил имя. Черновик сохранён в форме. Повторите попытку.');
+        if (error.status === 401) {
+          if (base === getApiBase() && auth?.rejectCurrentSession(credential)) {
+            expiredOwnerId = owner.userId;
+            nameOnly = false;
+            // These are hints for a NEW login, not authority. Never switch to a
+            // stale role or prefill an unrelated phone from the local demo row.
+            draft.role = owner.activeRole;
+            draft.phone = (verifiedPhone || '').replace(/\D/g, '');
+            openPhoneStep('Сессия истекла. Войдите снова в тот же аккаунт, чтобы продолжить с черновиком.');
+          } else {
+            setStepError('Вход изменился. Старый запрос не подтвердил имя.');
+            login.hidden = false;
+          }
+          return;
+        }
+        const failure = nameSaveFailure(error);
+        blockedUntil = failure.action === 'retry' ? null : failure.action;
+        nextBtn.textContent = blockedUntil ? saveLabel : 'Повторить сохранение';
+        setStepError(failure.message);
       } finally {
         busy = false;
-        if (mounted()) for (const control of controls) control.disabled = false;
+        if (mounted()) {
+          for (const control of controls) control.disabled = false;
+          nextBtn.disabled = !!blockedUntil;
+        }
       }
     });
   }
