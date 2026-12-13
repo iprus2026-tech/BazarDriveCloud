@@ -1,8 +1,12 @@
 // #973: SQL only. Mutations are called under the subject vehicle lock in the same transaction.
 export async function existsActiveBlockForVehicle(client, vehicleId) {
+  // A vehicle row lock orders writers but cannot refresh a REPEATABLE READ / SERIALIZABLE
+  // snapshot. Only statement snapshots can prove absence. PG treats READ UNCOMMITTED as
+  // READ COMMITTED; a role whose view is filtered cannot prove absence at either level.
   const { rows } = await client.query(
     `SELECT EXISTS (SELECT FROM public.vehicle_operational_block WHERE vehicle_id = $1 AND status = 'ACTIVE') AS blocked
-      WHERE NOT row_security_active('public.vehicle_operational_block'::regclass)`, [vehicleId]);
+      WHERE current_setting('transaction_isolation') IN ('read committed', 'read uncommitted')
+        AND NOT row_security_active('public.vehicle_operational_block'::regclass)`, [vehicleId]);
   // Only an authoritative boolean false is evidence of absence; a filtered/missing result is not.
   return rows[0]?.blocked;
 }

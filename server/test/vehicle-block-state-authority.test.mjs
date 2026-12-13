@@ -154,6 +154,28 @@ function within(db, client) {
   return { ...db, tx: fn => fn(client) };
 }
 
+test('a transaction-wide snapshot cannot authorize a switch or shift after a later committed block', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  const other = await db.tx(c => grantOwnerVehicle(c, driverId));
+  assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+  const before = await readSelection(db, driverId);
+  await db.tx(async client => {
+    await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    await readSelection(client, driverId); // establish the snapshot before either apply
+    for (const id of [vehicleId, other.vehicleId]) {
+      assert.equal((await applyVehicleBlock(db, { vehicleId: id, blockReason: 'SAFETY_HOLD' }, safety)).code, 'APPLIED');
+    }
+    const snapshot = within(db, client);
+    const unknown = { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
+    assert.deepEqual(await setDriverSelection(snapshot, driverId, other), unknown);
+    assert.deepEqual(await openDriverShift(snapshot, driverId), unknown);
+  });
+  assert.equal(await readState(db, vehicleId), 'BLOCKED');
+  assert.equal(await readState(db, other.vehicleId), 'BLOCKED');
+  assert.deepEqual(await readSelection(db, driverId), before);
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+});
+
 test('real block-table read timeout: both operations return UNKNOWN, with no durable changes; retry succeeds', dbTest, async t => {
   const { db, driverId, assignmentId } = await fixture(t);
   const second = await db.tx(c => grantOwnerVehicle(c, driverId));
