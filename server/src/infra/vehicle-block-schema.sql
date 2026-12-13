@@ -4,6 +4,12 @@ SELECT EXISTS (
   SELECT FROM pg_class b
   WHERE b.oid = to_regclass('public.vehicle_operational_block') AND b.relkind = 'r'
     AND NOT b.relrowsecurity
+    AND has_schema_privilege(current_user, b.relnamespace, 'USAGE')
+    -- Exactly the two columns read by EXISTS ACTIVE. Column-level SELECT is enough;
+    -- checking table ownership or the migrator's privileges would miss a broken app role.
+    AND (SELECT count(*) FROM pg_attribute a
+         WHERE a.attrelid = b.oid AND a.attname IN ('vehicle_id', 'status') AND NOT a.attisdropped
+           AND has_column_privilege(current_user, b.oid, a.attnum, 'SELECT')) = 2
     AND NOT EXISTS (
       SELECT FROM (VALUES
         ('id', 'uuid', true), ('vehicle_id', 'uuid', true), ('block_reason', 'text', true),

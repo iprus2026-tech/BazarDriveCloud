@@ -1,11 +1,72 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import pg from 'pg';
+import { loadConfig } from '../src/config.js';
+import { buildApp } from '../src/server.js';
 
 const connectionString = process.env.DATABASE_URL;
 const dbTest = { skip: !connectionString && 'DATABASE_URL not set' };
 const schemaProbe = await readFile(new URL('../src/infra/vehicle-block-schema.sql', import.meta.url), 'utf8');
+
+test('readyz uses the effective role: schema usage, both read columns, no RLS or write grants', dbTest, async t => {
+  // Like the migration-replay tests, use a unique disposable database. No grant, default
+  // privilege or RLS change is made on the shared suite tables or on any existing role.
+  const suffix = randomUUID().replaceAll('-', '');
+  const database = 'bd_block_read_' + suffix;
+  const role = 'bd_block_reader_' + suffix;
+  const admin = new pg.Client({ connectionString });
+  await admin.connect();
+  let adminDb, app;
+  t.after(async () => {
+    try {
+      if (app) await app.close();
+      if (adminDb) await adminDb.end();
+      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+      await admin.query(`DROP ROLE IF EXISTS ${role}`);
+    } finally { await admin.end(); }
+  });
+  await admin.query(`CREATE DATABASE ${database} TEMPLATE template0`);
+  await admin.query(`CREATE ROLE ${role} NOLOGIN`);
+  const url = new URL(connectionString);
+  url.pathname = '/' + database;
+  adminDb = new pg.Client({ connectionString: url.toString() });
+  await adminDb.connect();
+  const dir = new URL('../migrations/', import.meta.url);
+  for (const file of (await readdir(dir)).filter(f => f.endsWith('.sql')).sort()) {
+    await adminDb.query(await readFile(new URL(file, dir), 'utf8'));
+  }
+  url.searchParams.set('options', '-c role=' + role);
+  app = await buildApp({ config: loadConfig({ NODE_ENV: 'test', DATABASE_URL: url.toString() }) });
+  assert.equal((await app.db.query('SELECT current_user')).rows[0].current_user, role);
+  async function expectReady(ready) {
+    const response = await app.inject({ method: 'GET', url: '/api/v1/readyz' });
+    assert.equal(response.statusCode, ready ? 200 : 503);
+    assert.deepEqual(response.json(), ready ? { status: 'ready', db: 'up' } : { status: 'degraded', db: 'schema-incomplete' });
+  }
+  const table = 'public.vehicle_operational_block';
+  const read = () => app.db.query(`SELECT EXISTS (SELECT FROM ${table} WHERE vehicle_id=$1 AND status='ACTIVE') AS blocked`, [randomUUID()]);
+  await adminDb.query('REVOKE USAGE ON SCHEMA public FROM PUBLIC');
+  await expectReady(false);
+  await adminDb.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
+  // Existing 0009 readiness reads this column's default via information_schema.columns.
+  await adminDb.query(`GRANT SELECT (status) ON public.merchants TO ${role}`);
+  await expectReady(false);
+  await assert.rejects(read, { code: '42501' });
+  await adminDb.query(`GRANT SELECT (vehicle_id) ON ${table} TO ${role}`);
+  await expectReady(false);
+  await adminDb.query(`GRANT SELECT (status) ON ${table} TO ${role}`);
+  await expectReady(true);
+  assert.equal((await read()).rows[0].blocked, false);
+  const { rows: [permissions] } = await app.db.query(
+    `SELECT has_table_privilege(current_user, $1, 'INSERT,UPDATE,DELETE') AS writes,
+            has_column_privilege(current_user, $1, 'applied_reason_note', 'SELECT') AS notes`, [table]);
+  assert.deepEqual(permissions, { writes: false, notes: false });
+  await adminDb.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+  assert.equal((await app.db.query('SELECT row_security_active($1::regclass) AS filtered', [table])).rows[0].filtered, true);
+  await expectReady(false);
+});
 
 async function transaction(t) {
   const c = new pg.Client({ connectionString });
