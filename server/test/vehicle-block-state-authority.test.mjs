@@ -339,10 +339,56 @@ for (const operation of ['selection', 'shift-open']) {
       reader => operation === 'selection' ? setDriverSelection(reader, driverId, { assignmentId }) : openDriverShift(reader, driverId));
     assert.equal(hold.code, 'APPLIED');
     assert.deepEqual(refused, { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+    assert.equal(await readState(db, vehicleId), 'BLOCKED');
     assert.deepEqual(await readSelection(db, driverId), before);
     assert.equal(await findOpenShiftForDriver(db, driverId), null);
   });
+
+  test(`${operation} checks before lift: refusal leaves no work; only a new request can proceed`, dbTest, async t => {
+    const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+    if (operation === 'shift-open') assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+    const before = await readSelection(db, driverId);
+    const hold = await applyVehicleBlock(db, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety);
+    const admit = reader => operation === 'selection' ? setDriverSelection(reader, driverId, { assignmentId }) : openDriverShift(reader, driverId);
+    const [refused, lifted] = await orderedRace(db, admit, writer => liftVehicleBlock(writer, { blockId: hold.blockId }, safety));
+    assert.deepEqual(refused, { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+    assert.equal(lifted.blockId, hold.blockId);
+    assert.equal(await readState(db, vehicleId), 'UNBLOCKED');
+    assert.deepEqual(await readSelection(db, driverId), before);
+    assert.equal(await findOpenShiftForDriver(db, driverId), null);
+    assert.equal((await admit(db)).code, operation === 'selection' ? 'SELECTED' : 'OPENED');
+    assert.equal((await readSelection(db, driverId)).assignment_id, assignmentId);
+  });
 }
+
+test('selection commits first: later apply preserves the selection but blocks shift admission', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  const [selected, hold] = await orderedRace(db, reader => setDriverSelection(reader, driverId, { assignmentId }),
+    writer => applyVehicleBlock(writer, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety));
+  assert.equal(selected.code, 'SELECTED');
+  assert.equal(hold.code, 'APPLIED');
+  assert.equal(await readState(db, vehicleId), 'BLOCKED');
+  assert.deepEqual(await readSelection(db, driverId), selected.selection);
+  assert.deepEqual(await openDriverShift(db, driverId), { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+});
+
+test('lift commits first: waiting selection sees the remaining holds, then the last lift', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  const first = await applyVehicleBlock(db, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety);
+  const last = await applyVehicleBlock(db, { vehicleId, blockReason: 'REGULATORY_HOLD' }, regulator);
+  const select = reader => setDriverSelection(reader, driverId, { assignmentId });
+  const [lifted, refused] = await orderedRace(db, writer => liftVehicleBlock(writer, { blockId: first.blockId }, safety), select);
+  assert.equal(lifted.blockId, first.blockId);
+  assert.deepEqual(refused, { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+  assert.equal(await readSelection(db, driverId), null);
+  const [released, selected] = await orderedRace(db, writer => liftVehicleBlock(writer, { blockId: last.blockId }, regulator), select);
+  assert.equal(released.blockId, last.blockId);
+  assert.equal(selected.code, 'SELECTED');
+  assert.deepEqual(await readSelection(db, driverId), selected.selection);
+  assert.equal(await readState(db, vehicleId), 'UNBLOCKED');
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+});
 
 test('open commits first: later apply does not close the shift or reset its selected assignment', dbTest, async t => {
   const { db, driverId, vehicleId, assignmentId } = await fixture(t);
