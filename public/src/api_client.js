@@ -115,6 +115,29 @@ export function getSession({ signal } = {}) {
   return apiFetch('/auth/session', { signal });
 }
 
+// Copy only display data. Neither a session read nor a name acknowledgement may
+// smuggle account/authority fields into the user store.
+export function readProfileName(value) {
+  if (!value || !['firstName', 'lastName', 'displayName'].every(key =>
+    value[key] === null || typeof value[key] === 'string')) return null;
+  return Object.freeze({ firstName: value.firstName, lastName: value.lastName, displayName: value.displayName });
+}
+
+export async function putProfileName({ firstName, lastName }, owner) {
+  const payload = await apiFetch('/auth/session/profile-name', {
+    method: 'PUT', body: { firstName, lastName }, expectedStatus: 200, signal: AbortSignal.timeout(10000),
+  });
+  const name = readProfileName(payload?.profileName);
+  const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+  if (payload?.userId !== owner.userId || payload?.sessionId !== owner.sessionId
+      || !name?.firstName || name.firstName !== normalized(firstName)
+      || name.lastName !== (normalized(lastName) || null)
+      || name.displayName !== [name.firstName, name.lastName].filter(Boolean).join(' ')) {
+    throw new ApiError({ code: 'PROFILE_PROTOCOL', retryable: true });
+  }
+  return name;
+}
+
 function validateLogoutSuccess(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)
       || payload.ok !== true) {

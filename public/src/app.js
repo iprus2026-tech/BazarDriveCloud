@@ -6,7 +6,7 @@ import { getTelegramLaunch } from './telegram_launch.js';
 import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
-import { user } from './state.js';
+import { user, projectSessionName } from './state.js';
 import { initSwUpdate } from './sw-update.js';
 import { initFavoriteRoutes } from './favorite_routes.js';
 import { initGlobalErrorOverlay } from './app_error_overlay.js';
@@ -91,6 +91,7 @@ register('/onboarding', (context) => {
     return bootSession.beginLogin({ ...options, switchRole: role => putSessionActiveRole(role) });
   },
   resumeLogin: () => bootSession.resumeLogin(),
+  currentUser: () => bootSession.getSnapshot().user,
   adoptRole: role => bootSession.adoptRole(role),
   roleConfirmed: role => bootSession.roleConfirmed(role),
   passengerConfirmed: () => bootSession.passengerConfirmed(),
@@ -147,6 +148,7 @@ async function syncProfileRole(context) {
   const userId = before.user.userId;
   profileSwitchOwner = context;
   let snapshot;
+  const oldName = user.get().displayName;
   try {
     snapshot = await bootSession.reconcile();
   } finally {
@@ -166,10 +168,14 @@ async function syncProfileRole(context) {
   // not hide a stale persisted role (other tabs and the next visit read user.v1).
   const override = getSmokeRole();
   const shown = override || user.get().role;
-  if (user.get().role === role && (!override || override === role)) return { ok: true, changed: false };
+  const nameChanged = oldName !== user.get().displayName;
+  if (user.get().role === role && (!override || override === role)) {
+    if (nameChanged) go((location.hash || '#/profile').slice(1));
+    return { ok: true, changed: nameChanged };
+  }
   clearSmokeRole();
   user.set({ role });
-  if (shown !== role) go('/profile');
+  if (shown !== role || nameChanged) go('/profile');
   return { ok: true, changed: true };
 }
 
@@ -311,6 +317,10 @@ window.addEventListener('storage', (event) => {
   // write version. Even same-actor replacement must not adopt another write.
   if ((!getAuthToken() || !getAuthUserId())
       && !(isAuthTabRejected() && user.get().role === 'guest')) user.resetCacheOnly();
+  // A verified wizard may keep its own draft mounted during reconciliation,
+  // but must not keep showing it after another tab removes/replaces the actor.
+  const before = bootSession.getSnapshot();
+  if (before.state === 'AUTHENTICATED' && before.user.userId !== getAuthUserId()) onboardingHandoffOwner = null;
   void bootSession.reconcile();
 });
 setScreenChromeMount(mountDriverRideReturn);
@@ -450,6 +460,7 @@ function onBootHashChange() {
 // Until routing starts, a direct hash navigation can still reach dev/docs.
 window.addEventListener('hashchange', onBootHashChange);
 bootSession.subscribe((snapshot) => {
+  if (snapshot.state === 'AUTHENTICATED') projectSessionName(snapshot.user, snapshot.user.profileName);
   // Keep the current OTP/profile draft mounted while its owner awaits handoff.
   // A later route generation cannot suppress the normal boot/admission UI.
   if (onboardingHandoffOwner?.isCurrent()) return;

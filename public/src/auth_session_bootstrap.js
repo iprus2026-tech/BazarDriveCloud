@@ -4,7 +4,7 @@ import { getAuthToken, getAuthUserId, getAuthPhone, setAuth, clearAuth, pinAuthT
   detachRejectedAuth, isAuthTabRejected, getAuthOwnerVersion, isAuthCandidate, commitAuthCandidate,
   adoptConfirmedAuth,
   AUTH_CLEAR_FOREIGN } from './auth_token.js';
-import { getSession } from './api_client.js';
+import { getSession, readProfileName } from './api_client.js';
 
 function confirmedUser(payload) {
   const u = payload?.user;
@@ -13,9 +13,11 @@ function confirmedUser(payload) {
       || typeof u.sessionId !== 'string' || !u.sessionId.trim()
       || ![null, 'passenger', 'driver'].includes(u.activeRole)
       || typeof u.phoneVerified !== 'boolean') return null;
-  // Copy only the current wire DTO; extra properties cannot grant authority.
+  // An older backend has no name surface. Do not treat a cached name as its answer.
+  const profileName = readProfileName(u.profileName);
+  if (u.profileName !== undefined && !profileName) return null;
   return Object.freeze({ userId: u.userId, sessionId: u.sessionId,
-    activeRole: u.activeRole, phoneVerified: u.phoneVerified });
+    activeRole: u.activeRole, phoneVerified: u.phoneVerified, ...(profileName && { profileName }) });
 }
 
 export function createAuthSessionBootstrap({

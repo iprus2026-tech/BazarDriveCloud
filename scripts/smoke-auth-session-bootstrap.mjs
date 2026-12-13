@@ -87,6 +87,7 @@ function installDOM({ parseIds = false, parseMarkup = false } = {}) {
     setAttribute(key, value) {
       this.attrs[key] = String(value);
       if (key === 'id') this.id = value;
+      if (key === 'value') this.value = value;
       if (key === 'class') this.className = value;
       if (key === 'disabled') this.disabled = true;
       if (key.startsWith('data-')) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
@@ -199,7 +200,8 @@ async function authStorageSyncCase(name) {
   register('/boot-proof', () => { products++; return new dom.Element('article'); });
   const refresh = deferred();
   const requests = [];
-  const session = response({ user: { ...userDTO('a'), activeRole: 'passenger' } });
+  const session = response({ user: { ...userDTO('a'), activeRole: 'passenger',
+    profileName: { firstName: 'Current passenger', lastName: null, displayName: 'Current passenger' } } });
   globalThis.fetch = (url, options) => {
     assert.ok(url.endsWith('/auth/session'), 'only session reconciliation is requested');
     requests.push(options.headers.Authorization);
@@ -253,7 +255,7 @@ async function authStorageSyncCase(name) {
   dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: next });
   await flush();
   if (sameActor) {
-    assert.deepEqual(user.get(), profile, 'same-account refresh retains the mounted profile');
+    assert.deepEqual(user.get(), { ...profile, firstName: null }, 'unconfirmed replacement cannot reuse the old bearer name');
     assert.equal(dom.elements.app.children[0].dataset.authBootState, 'SESSION_RECONCILING');
     // A second event during reconciliation must not lose the pinned actor.
     dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: next });
@@ -261,7 +263,7 @@ async function authStorageSyncCase(name) {
     refresh.resolve(session);
     await flush();
     assert.equal(location.hash, route, 'same-account refresh stays on the product route');
-    assert.deepEqual(user.get(), profile);
+    assert.deepEqual(user.get(), { ...profile, displayName: 'Current passenger' });
     assert.equal(auth.getAuthToken(), 'refreshed-token');
     assert.ok(products > 1, 'product route resumes after reconciliation');
     assert.ok(requests.slice(1).every(value => value === 'Bearer refreshed-token'));
@@ -2716,6 +2718,63 @@ async function guestPublicCase(name) {
   console.error = oldError; console.warn = oldWarn;
 }
 
+async function profileNameCase(scenario) {
+  const dom = installDOM({ parseMarkup: true });
+  const { user, readNameDraft } = await import('../public/src/state.js');
+  const auth = await import('../public/src/auth_token.js');
+  user.set({ welcomeSeen: true, onboarded: true, role: 'passenger', firstName: 'Legacy unrelated cache' });
+  localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'fixture-a', userId: 'a' }));
+  globalThis.__BD_API_BASE__ = 'https://api.invalid';
+  location.hash = '#/onboarding?step=name';
+  const saved = { firstName: 'Марина', lastName: null, displayName: 'Марина' };
+  const changed = { firstName: 'Мария', lastName: null, displayName: 'Мария' };
+  const session = { ...userDTO('a'), activeRole: 'passenger', profileName: saved };
+  const pending = deferred();
+  let puts = 0;
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith('/auth/session')) return response({ user: session });
+    assert.ok(url.endsWith('/auth/session/profile-name'));
+    assert.equal(options.headers.Authorization, 'Bearer fixture-a');
+    assert.deepEqual(JSON.parse(options.body), { firstName: 'Мария', lastName: '' });
+    puts++;
+    return pending.promise;
+  };
+  await import('../public/src/app.js'); await flush();
+  const node = id => document.getElementById(id);
+  const first = node('ob-firstname');
+  assert.equal(first.value, 'Марина');
+  assert.equal(puts, 0, 'legacy cache is never uploaded');
+  first.value = 'Мария';
+  for (const fn of first.handlers.input) fn();
+  const button = node('ob-next');
+  button.click(); button.click(); await flush();
+  assert.equal(puts, 1, 'one in-flight write');
+  assert.equal(user.get().firstName, 'Марина');
+  assert.equal(readNameDraft('a').firstName, 'Мария');
+  assert.equal(readNameDraft('b'), null);
+  if (scenario === 'late-account-change') {
+    const newAuth = JSON.stringify({ token: 'fixture-b', userId: 'b' });
+    localStorage.setItem(auth.AUTH_STORAGE_KEY, newAuth);
+    dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: newAuth });
+    await flush();
+    assert.notEqual(node('ob-firstname'), first, 'foreign credential detaches the old name form');
+    pending.resolve(response({ userId: 'a', sessionId: session.sessionId, profileName: changed }));
+    await flush();
+    assert.equal(user.get().firstName, null);
+    assert.equal(puts, 1, 'stale acknowledgement never writes as the new actor');
+  } else {
+    if (scenario === 'network') pending.reject(Error('offline'));
+    if (scenario === 'expired') pending.resolve(response({ code: 'UNAUTHENTICATED' }, 401));
+    if (scenario === 'wrong-owner') pending.resolve(response({ userId: 'b', sessionId: session.sessionId, profileName: changed }));
+    if (scenario === 'wrong-name') pending.resolve(response({ userId: 'a', sessionId: session.sessionId, profileName: saved }));
+    await flush();
+    assert.equal(node('ob-firstname'), first);
+    assert.equal(first.value, 'Мария'); assert.equal(user.get().firstName, 'Марина');
+    assert.equal(button.disabled, false); assert.ok(node('ob-err').textContent);
+    assert.equal(node('ob-name-login').hidden, scenario !== 'expired');
+  }
+}
+
 async function loginHandoffCase(name) {
   const dom = installDOM({ parseMarkup: true });
   const router = await import('../public/src/router.js');
@@ -2746,6 +2805,12 @@ async function loginHandoffCase(name) {
       assert.equal(options.headers.Authorization, 'Bearer new-token');
       assert.ok(localStorage.getItem('bazardrive.auth.v1'), 'revoke precedes local detach');
       return response({ ok: true });
+    }
+    if (url.endsWith('/auth/session/profile-name')) {
+      assert.equal(options.headers.Authorization, 'Bearer new-token');
+      assert.deepEqual(JSON.parse(options.body), { firstName: 'QA', lastName: '' });
+      return response({ userId: 'new-user', sessionId: 'new-session',
+        profileName: { firstName: 'QA', lastName: null, displayName: 'QA' } });
     }
     assert.ok(url.endsWith('/auth/session'), 'handoff cannot call domain endpoints');
     if (rejectedFresh && options.headers.Authorization === 'Bearer old-token') return response({ user: null });
@@ -2845,6 +2910,8 @@ async function loginHandoffCase(name) {
     node('ob-finish').click(); await flush();
     assert.equal(products, 1);
     assert.equal(requests.length, 0);
+    assert.equal(user.get().firstName, 'Demo');
+    assert.equal(JSON.parse(localStorage.getItem('bazardrive.user.v1')).displayName, 'Demo');
     assert.equal(localStorage.getItem('bazardrive.auth.v1'), null);
     return;
   }
@@ -3182,6 +3249,12 @@ async function repairHandoffCase(name) {
       if (verifies === 1) return routeCase || lateSession ? response(verified('a')) : oldVerify.promise;
       return response(verified(name === 'same-phone-request' ? 'a' : 'b'));
     }
+    if (url.endsWith('/auth/session/profile-name')) {
+      const id = name === 'same-phone-request' ? 'a' : 'b';
+      assert.equal(options.headers.Authorization, 'Bearer fixture-token-' + id);
+      return response({ userId: id, sessionId: 'fixture-session',
+        profileName: { firstName: 'QA', lastName: null, displayName: 'QA' } });
+    }
     assert.ok(url.endsWith('/auth/session'), 'repair only exercises auth endpoints');
     sessions++;
     if (routeCase) return sessions === 1 ? oldSession.promise : retrySession.promise;
@@ -3323,6 +3396,8 @@ if (process.argv[2] === '--onboarding-detach-case') {
 } else if (process.argv[2] === '--repair-handoff-case') {
   await repairHandoffCase(process.argv[3]);
   console.log('PASS actual app OTP/retry repair: ' + process.argv[3]);
+} else if (process.argv[2] === '--profile-name-case') {
+  await profileNameCase(process.argv[3]);
 } else if (process.argv[2] === '--login-handoff-case') {
   await loginHandoffCase(process.argv[3]);
   console.log('PASS actual app/onboarding handoff — ' + process.argv[3]);
@@ -4445,6 +4520,12 @@ if (process.argv[2] === '--onboarding-detach-case') {
     'deferred-guest-preforeign', 'deferred-guest-malformed']) {
     await check('B2-B1 actual app/onboarding: ' + scenario, () => {
       execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--onboarding-detach-case', scenario],
+        { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
+    });
+  }
+  for (const scenario of ['network', 'expired', 'wrong-owner', 'wrong-name', 'late-account-change']) {
+    await check('own name: ' + scenario, () => {
+      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--profile-name-case', scenario],
         { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });
     });
   }

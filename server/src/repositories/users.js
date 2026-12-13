@@ -43,6 +43,26 @@ export async function findUserAuthorityById(db, userId) {
   return rows[0] ?? null;
 }
 
+// Only the session owner's read and name-write routes need these profile fields.
+// Keep them out of the general authority/grant projection.
+export async function readSessionAccount(db, userId, { forUpdate = false } = {}) {
+  const { rows } = await db.query(
+    `SELECT id, roles, phone_verified, first_name, last_name, display_name
+       FROM users WHERE id = $1${forUpdate ? ' FOR UPDATE' : ''}`,
+    [userId],
+  );
+  return rows[0] ?? null;
+}
+
+export async function updateUserName(db, userId, firstName, lastName, displayName) {
+  const { rows } = await db.query(
+    `UPDATE users SET first_name = $2, last_name = $3, display_name = $4
+      WHERE id = $1 RETURNING first_name, last_name, display_name`,
+    [userId, firstName, lastName, displayName],
+  );
+  return rows[0];
+}
+
 // Find-or-create the account for a phone, atomically. The uq_users_phone partial unique
 // index is the arbiter, so a repeat phone returns the SAME row id — two devices verifying
 // the same number resolve to ONE account (this is what replaces the identical hardcoded

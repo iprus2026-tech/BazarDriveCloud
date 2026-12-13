@@ -217,6 +217,9 @@ expect('mock_api.js keeps the mock/localStorage feed path as the OFF fallback',
   /return mergeFeedAndRideOrderPosts\(/.test(mockApiSrc));
 
 const swVer = Number((swSrc.match(/VERSION\s*=\s*'v(\d+)'/) || [])[1] || 0);
+expect('own-name cutover ships the boot, store, transport and both name-entry screens in v440+',
+  swVer >= 440 && ['app', 'api_client', 'auth_session_bootstrap', 'state', 'screens/profile', 'screens/onboarding']
+    .every(file => swSrc.includes(`'./src/${file}.js'`)));
 expect('sw.js VERSION bumped to v248+ (mock_api now imports the precached seam modules)', swVer >= 248,
   `v${swVer}`);
 expect('sw.js precaches api_config.js', /['"]\.\/src\/api_config\.js['"]/.test(swSrc));

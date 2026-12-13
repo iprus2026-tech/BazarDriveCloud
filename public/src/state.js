@@ -1,4 +1,41 @@
+import { getApiBase, getSessionToken, isBackendEnabled } from './api_config.js';
+import { getAuthUserId } from './auth_token.js';
+
 const KEY = 'bazardrive.user.v1';
+const NAME_DRAFT_KEY = 'bazardrive.profile_name_draft.v1';
+const unnamed = Object.freeze({ firstName: null, lastName: null, displayName: null });
+let sessionName = null;
+
+// Unlike the demo store, the backend name is memory-only and bound to the
+// confirmed actor. A tab with an absent/replaced bearer cannot read its projection.
+export function projectSessionName(owner, name) {
+  const token = getSessionToken();
+  if (token && owner?.userId && owner.userId === getAuthUserId()) {
+    sessionName = { userId: owner.userId, base: getApiBase(), token, name: name ?? unnamed };
+  }
+}
+
+export function readNameDraft(userId) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(NAME_DRAFT_KEY));
+    if (userId && saved?.userId === userId && saved.base === getApiBase()
+        && typeof saved.firstName === 'string' && typeof saved.lastName === 'string') {
+      return { firstName: saved.firstName, lastName: saved.lastName };
+    }
+  } catch { /* The mounted form also holds the draft when storage is unavailable. */ }
+  return null;
+}
+
+export function keepNameDraft(userId, { firstName, lastName }) {
+  if (!userId || userId !== getAuthUserId()) return;
+  try { sessionStorage.setItem(NAME_DRAFT_KEY, JSON.stringify({ userId, base: getApiBase(), firstName, lastName })); }
+  catch { /* Keep the editable in-memory draft. */ }
+}
+
+export function clearNameDraft({ exceptUserId } = {}) {
+  if (exceptUserId && readNameDraft(exceptUserId)) return;
+  try { sessionStorage.removeItem(NAME_DRAFT_KEY); } catch { /* Always owner-checked on read. */ }
+}
 
 // Driver document readiness model (BD-PROFILE-DOCS-01 / BD-DRIVER-DOCS-01).
 //
@@ -337,7 +374,16 @@ function liftRequiredDocsToUploaded(state) {
 }
 
 export const user = {
-  get() { return { ...load() }; },
+  get() {
+    const account = { ...load() };
+    if (isBackendEnabled()) {
+      const current = sessionName && sessionName.base === getApiBase()
+        && sessionName.userId === getAuthUserId() && sessionName.token === getSessionToken();
+      Object.assign(account, current ? sessionName.name : unnamed);
+      delete account.name; // legacy alias used by older order/offer display fallbacks
+    }
+    return account;
+  },
   set(patch) {
     load();
     let merged = { ...cache, ...patch };
@@ -357,12 +403,14 @@ export const user = {
     persist();
   },
   reset() {
+    sessionName = null;
     cache = normalize(buildDefaults());
     persist();
   },
   // Cross-tab detach: reset only this tab's in-memory projection. The foreign
   // replacement actor owns the shared persisted profile and must not be wiped.
   resetCacheOnly() {
+    sessionName = null;
     cache = normalize(buildDefaults());
   },
   setCacheOnly(patch) {

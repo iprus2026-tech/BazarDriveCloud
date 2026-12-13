@@ -68,6 +68,7 @@ const CLEARED = [
 //   documented:false → must NOT appear in storage_boundary.js at all.
 //   session:true     → lives in sessionStorage (seeded there for the clear test).
 const NOT_CLEARED = [
+  { key: 'bazardrive.profile_name_draft.v1', documented: true, session: true }, // resetLocalSession
   { key: 'bazardrive.user.v1', documented: true },            // reset by auth flow (user.reset)
   { key: 'bazardrive.smoke_role.v1', documented: true, session: true }, // reset by auth flow (clearSmokeRole)
   { key: 'bazardrive.auth.rejected_projection.v1', documented: false, session: true }, // tab-local auth orchestration marker

@@ -18,6 +18,8 @@
 // storage layout):
 //
 //   bazardrive.auth.v1              → auth_token.js (clearAuth() — the bearer-token session, R17)
+//   bazardrive.profile_name_draft.v1 → state.js, tab-only manual retry for the same server/account;
+//                                      resetLocalSession clears on logout or login as another user.
 //
 // Not cleared here, documented: bazardrive.auth.confirmed.v1 → auth_token.js — the ownerVersion
 // of the last server-confirmed auth record (new-tab continuity). A pointer only: no token, no

@@ -16,7 +16,7 @@
 // per-identity scoped history can be re-introduced once we have a stable
 // user id to scope keys under.
 
-import { user } from './state.js';
+import { user, clearNameDraft } from './state.js';
 import { clearUserScopedStorage, clearUserScopedCachesPreservingAuth,
   AUTH_CLEAR_FOREIGN } from './storage_boundary.js';
 export { AUTH_CLEAR_FOREIGN };
@@ -38,9 +38,10 @@ export function setLocalLogoutObserver(observer) {
 // BD-TG-MINIAPP-01 M1 — likewise the tab's raw Telegram initData, so a logout never
 // leads to a silent re-sign-in in the same tab (the launch environment stays).
 export function resetLocalSession({ allowForeignDetach = false,
-  clearAccountStateOnForeignDetach = false, expectedAuth } = {}) {
+  clearAccountStateOnForeignDetach = false, expectedAuth, nextUserId } = {}) {
   const cleared = clearUserScopedStorage({ expectedAuth });
   if (cleared === false) return false;
+  clearNameDraft({ exceptUserId: nextUserId });
   clearSmokeRole();
   clearTelegramInitData();
   if (cleared === AUTH_CLEAR_FOREIGN) {

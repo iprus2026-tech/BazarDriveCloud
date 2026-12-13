@@ -4,7 +4,7 @@ docType: process
 title: Mini Yonder Backend Spine docs build integration
 owner: docs-contract-agent
 status: current
-revision: 2026-11-30
+revision: 2026-12-13
 effectiveFrom: 2026-06-19
 reviewAfter: 2026-12-19
 visibleFor: [developer, dispatcher, product, qa]
@@ -62,7 +62,8 @@ _Historical concept mock: labels inside this image predate the implemented serve
 |---|---|---|---|---|---|
 | `GET /api/v1/health` | LIVE | Operational endpoint; no user session | No product tables; no I/O | Deployment liveness probe only | health route smoke |
 | `GET /api/v1/readyz` | LIVE | Operational endpoint; no user session | Reads PostgreSQL connectivity and migration state | Deployment readiness probe only | readiness + migration CI |
-| `GET /api/v1/auth/session` | LIVE / PILOT-BLOCKED | Resolves an optional bearer session; expiry/revocation policy remains a pilot gate | Reads `auth_session` for the bearer and `users` for the account's current grants | `api_client.getSession()`; API base remains guarded/off by default | auth route/repository tests |
+| `GET /api/v1/auth/session` | LIVE / PILOT-BLOCKED | Resolves an optional bearer session; expiry/revocation policy remains a pilot gate | Reads `auth_session` for the bearer and `users` for the account's current grants and profile name | Login/reload projects the owner's name for Passenger and Driver; backend OFF stays local | auth route/repository and profile-name tests |
+| `PUT /api/v1/auth/session/profile-name` | LIVE / PILOT-BLOCKED | Live session and verified account; accepts first and last name only | Atomically updates only the owner's existing name fields; roles, phone and verification are unchanged | Explicit name save in Passenger, Driver and onboarding; skip never writes | Name contract in `server/README.md`; source/producer tests only (#1262), separate deployment and Lab/QA gates |
 | `POST /api/v1/auth/logout` | LIVE / PILOT-BLOCKED | Optional bearer; current session is server-resolved. No request body/query; clients cannot select `sessionId`, `userId` or `token` | Live bearer lookup reads `auth_session`; live logout updates only the resolved row's `revoked_at`. No sibling/global revocation | B2-A explicit Profile/Settings and B2-B1 already-owned Guest/actual full-onboarding root abandon use `api_client.logoutSession()` through the shared server-first coordinator. B2-B2 R1 uses `api_client.revokeUnacceptedSession()` only for a client-observed late OTP bearer; lost-response/failed-cleanup guarantees and account switch remain deferred | auth HTTP/repository tests; client logout/API/bootstrap/Profile/Settings smokes |
 | `POST /api/v1/auth/otp/request` | LIVE / PILOT-BLOCKED | Public request; per-phone resend pause and hourly caps per phone and per source address (`429 OTP_RATE_LIMITED` + `Retry-After`, BD-AUTH-HARDEN-01 #824 / #1144); on a public stand (`PUBLIC_EXPOSURE=true`, BD-STAND-PUBLIC-01 #1124 / #1134) both OTP routes answer `403 OTP_DISABLED`; still no production delivery provider | Writes hashed codes to `auth_otp` | guarded auth cutover; dev response may include `devCode` only in dev mode | OTP request tests + auth hardening issue owner |
 | `POST /api/v1/auth/otp/verify` | LIVE / PILOT-BLOCKED | Public verification; attempt cap enforced; final session lifecycle remains a pilot gate | Reads the latest live `auth_otp` and commits its attempt increment before the success transaction. On a correct code, one transaction consumes the OTP, upserts/verifies `users` and inserts `auth_session`; the separate attempt count therefore persists on failed verification | guarded auth/token cutover | OTP concurrency + session tests |

@@ -75,6 +75,7 @@ test('active role: a dual-role account switches its session; the offer gate foll
   assert.deepEqual(await f.sessionRow(a.token), {
     userId: a.user.userId, sessionId: (await f.sessionRow(a.token)).sessionId,
     activeRole: 'passenger', phoneVerified: true, roles: ['passenger', 'driver'],
+    profileName: { firstName: null, lastName: null, displayName: null },
   }, 'GET /auth/session carries the current grants');
   assert.equal((await f.offer(a.token)).statusCode, 403);
 

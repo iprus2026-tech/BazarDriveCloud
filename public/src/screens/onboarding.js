@@ -1,9 +1,12 @@
-import { user, REQUIRED_DOCS, shiftMarksFromDocuments } from '../state.js';
+import {
+  user, REQUIRED_DOCS, shiftMarksFromDocuments, projectSessionName, readNameDraft, keepNameDraft, clearNameDraft,
+} from '../state.js';
 import { isPlausiblePlate, VEHICLE_TEXT_MAX } from '../garage.js';
 import { go, consumePendingAction } from '../router.js';
 import { escapeHtml } from '../util.js';
-import { isBackendEnabled } from '../api_config.js';
-import { apiFetch, revokeUnacceptedSession } from '../api_client.js';
+import { getApiBase, getSessionToken, isBackendEnabled } from '../api_config.js';
+import { getAuthUserId } from '../auth_token.js';
+import { apiFetch, putProfileName, revokeUnacceptedSession } from '../api_client.js';
 import { resetLocalSession } from '../mock_auth.js';
 import { clearSmokeRole } from '../smoke_role.js';
 import {
@@ -322,12 +325,12 @@ function renderOTP(draft, step, total) {
   `;
 }
 
-function renderProfile(draft, step, total) {
+function renderProfile(draft, step, total, nameOnly) {
   return `
-    ${renderHeader(true, step, total)}
+    ${renderHeader(true, step, nameOnly ? 1 : total)}
     <div class="ob-scroll">
       <h1 class="ob-title">Ваш профиль</h1>
-      <p class="ob-subtitle">Пассажиры и водители увидят ваше имя</p>
+      <p class="ob-subtitle">Имя в профиле пассажира и водителя</p>
       <div class="ob-avatar-wrap" aria-hidden="true">
         <div class="ob-avatar-circle">${SVG_PERSON}</div>
         <div class="ob-avatar-cam">${SVG_CAMERA}</div>
@@ -349,8 +352,10 @@ function renderProfile(draft, step, total) {
       </div>
     </div>
     <div class="ob-footer">
-      <button type="button" class="bd-btn primary" id="ob-next">Продолжить</button>
-      <button type="button" class="bd-btn ghost" id="ob-skip">Пропустить</button>
+      <p class="ob-subtitle" id="ob-err" role="alert" hidden></p>
+      <button type="button" class="bd-btn primary" id="ob-next">${nameOnly ? 'Сохранить имя' : 'Продолжить'}</button>
+      <button type="button" class="bd-btn ghost" id="ob-skip">${nameOnly ? 'Отмена' : 'Пропустить'}</button>
+      <button type="button" class="bd-btn ghost" id="ob-name-login" hidden>Подтвердить вход</button>
     </div>
   `;
 }
@@ -513,6 +518,10 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
   // Accumulated draft — cleared on finish
   const currentUser = user.get();
   const recoveredLogin = auth?.recoveredLogin ?? null;
+  const sessionUser = auth?.currentUser?.();
+  const nameOnly = getHashQuery().get('step') === 'name' && currentUser.onboarded === true
+    && !recoveredLogin && !auth?.hasUncommittedLogin?.()
+    && (!isBackendEnabled() || (sessionUser?.userId && sessionUser.userId === getAuthUserId()));
 
   // Deep-link support: #/onboarding?step=phone routes here from the passenger
   // "needs phone" gate (profile.js). For an already-onboarded user this runs a
@@ -566,7 +575,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
   let otpAdvanceTimer = null;
   let otpSubmitting = false;
   let verifiedResponseReceived = recoveredLogin !== null;
-  let passengerIdentity = recoveredLogin?.user ?? null;
+  let passengerIdentity = nameOnly ? sessionUser : recoveredLogin?.user ?? null;
   let otpGeneration = 0;
   let otpAttempt = recoveredLogin ? {
     generation: 0,
@@ -674,9 +683,9 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
         const accept = auth.beginLogin({
           isCurrent: () => ownsAttempt(attempt),
           expectedRole: expectedAuthRole(),
-          resetAccount: ({ accountSwitch } = {}) => {
+          resetAccount: ({ accountSwitch, nextUserId } = {}) => {
             const resetOk = resetLocalSession({ allowForeignDetach: true,
-              clearAccountStateOnForeignDetach: true });
+              clearAccountStateOnForeignDetach: true, nextUserId });
             if (resetOk === false) return false;
             accountBoundaryResetDuringLogin = true;
             accountSwitchedDuringLogin = accountSwitch === true;
@@ -967,7 +976,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
   function currentStep() { return steps()[step]; }
 
   // Explicit recovered authority resumes at profile without a second OTP.
-  if (recoveredLogin) {
+  if (nameOnly || recoveredLogin) {
     const profileIdx = steps().indexOf('profile');
     if (profileIdx >= 0) step = profileIdx;
   } else if (startAtPhone) {
@@ -1053,6 +1062,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
 
   function back() {
     if (!ownsScreen() || detachSubmitting) return;
+    if (nameOnly) { go('/profile'); return; }
     if (isBackendEnabled() && currentStep() === 'otp') invalidateOtpAttempt();
     clearOtpAdvanceTimer();
     if (step === 0) {
@@ -1111,9 +1121,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       welcomeSeen: true,
       role,
       phone,
-      firstName: draft.firstName,
-      lastName: draft.lastName,
-      displayName,
+      ...(!backend && { firstName: draft.firstName, lastName: draft.lastName, displayName }),
       city: '',
       vehicleMake: draft.vehicleMake,
       vehicleModel: draft.vehicleModel,
@@ -1159,7 +1167,16 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       case 'role':    root.innerHTML = renderRole(draft, step, total);    break;
       case 'phone':   root.innerHTML = renderPhone(draft, step, total);   break;
       case 'otp':     root.innerHTML = renderOTP(draft, step, total);     break;
-      case 'profile': root.innerHTML = renderProfile(draft, step, total); break;
+      case 'profile': {
+        if (isBackendEnabled()) {
+          const account = user.get();
+          draft.firstName = account.firstName || '';
+          draft.lastName = account.lastName || '';
+          Object.assign(draft, readNameDraft(passengerIdentity?.userId));
+        }
+        root.innerHTML = renderProfile(draft, nameOnly ? 0 : step, total, nameOnly);
+        break;
+      }
       case 'car':     root.innerHTML = renderCar(draft, step, total);     break;
       case 'docs':    root.innerHTML = renderDocs(draft, step, total);    break;
       case 'done':    root.innerHTML = renderDone(draft);                  break;
@@ -1168,6 +1185,87 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
 
     root.dataset.step = name;
     attachListeners(name);
+  }
+
+  function wireNameStep(nextBtn, skipBtn, backBtn) {
+    const first = root.querySelector('#ob-firstname');
+    const last = root.querySelector('#ob-lastname');
+    const login = root.querySelector('#ob-name-login');
+    const backend = isBackendEnabled();
+    const owner = passengerIdentity;
+    const token = backend ? getSessionToken() : null;
+    const base = backend ? getApiBase() : null;
+    const mounted = () => ownsScreen() && root.querySelector('#ob-firstname') === first;
+    const ownsSession = () => token && token === getSessionToken() && base === getApiBase()
+      && owner?.userId === getAuthUserId() && (nameOnly
+        ? auth?.currentUser?.()?.sessionId === owner.sessionId : canContinueAuthority());
+    let edited = backend && !!readNameDraft(owner?.userId);
+    let busy = false;
+    const advance = () => nameOnly ? go('/profile') : next();
+    if (edited) setStepError('Есть несохранённый черновик. Проверьте имя и повторите сохранение.');
+    function onInput() {
+      draft.firstName = backend ? first.value : first.value.trim();
+      draft.lastName = backend ? last.value : last.value.trim();
+      edited = true;
+      if (backend && ownsSession()) {
+        keepNameDraft(owner.userId, draft);
+        nextBtn.textContent = nameOnly ? 'Сохранить имя' : 'Сохранить имя и продолжить';
+      }
+      setStepError('');
+    }
+    first.addEventListener('input', onInput);
+    last.addEventListener('input', onInput);
+    skipBtn.addEventListener('click', () => {
+      if (!mounted() || busy) return;
+      if (backend && ownsSession()) clearNameDraft();
+      advance();
+    });
+    login.addEventListener('click', () => {
+      if (nameOnly) go('/onboarding?step=phone');
+      else returnToAuthVerification();
+    });
+    nextBtn.addEventListener('click', async () => {
+      if (!mounted() || busy) return;
+      if (first.value !== draft.firstName || last.value !== draft.lastName) onInput();
+      if (!backend) {
+        if (nameOnly) user.set({ firstName: draft.firstName, lastName: draft.lastName,
+          displayName: [draft.firstName, draft.lastName].filter(Boolean).join(' ') || 'Пользователь' });
+        advance();
+        return;
+      }
+      if (!ownsSession()) {
+        setStepError('Вход изменился. Подтвердите его перед сохранением.');
+        login.hidden = false;
+        return;
+      }
+      if (!draft.firstName.trim() && (edited || nameOnly)) {
+        setStepError('Введите имя. Чтобы оставить профиль без изменений, не сохраняйте черновик.');
+        return;
+      }
+      if (!edited) { advance(); return; } // never upload a cached/default/untouched name
+      busy = true;
+      const controls = [first, last, nextBtn, skipBtn, backBtn];
+      for (const control of controls) control.disabled = true;
+      setStepError('Сохраняем имя…');
+      try {
+        const saved = await putProfileName(draft, owner);
+        if (!mounted()) return;
+        if (!ownsSession()) throw Object.assign(new Error(), { status: 401 });
+        projectSessionName(owner, saved);
+        clearNameDraft();
+        advance();
+      } catch (error) {
+        if (!mounted()) return;
+        nextBtn.textContent = 'Повторить сохранение';
+        login.hidden = error.status !== 401 && error.status !== 403 && ownsSession();
+        setStepError(!login.hidden ? 'Имя не подтверждено. Войдите снова в тот же аккаунт.'
+          : [400, 413].includes(error.status) ? 'Проверьте имя (1–64 символа) и фамилию (до 64), без управляющих символов.'
+          : 'Сервер не подтвердил имя. Черновик сохранён в форме. Повторите попытку.');
+      } finally {
+        busy = false;
+        if (mounted()) for (const control of controls) control.disabled = false;
+      }
+    });
   }
 
   // ── Event wiring per step ─────────────────────────────────────────────────
@@ -1318,12 +1416,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       }
 
       case 'profile': {
-        const firstInput = root.querySelector('#ob-firstname');
-        const lastInput  = root.querySelector('#ob-lastname');
-        if (firstInput) firstInput.addEventListener('input', () => { draft.firstName = firstInput.value.trim(); });
-        if (lastInput)  lastInput.addEventListener('input',  () => { draft.lastName  = lastInput.value.trim(); });
-        if (nextBtn) nextBtn.addEventListener('click', next);
-        if (skipBtn) skipBtn.addEventListener('click', next);
+        wireNameStep(nextBtn, skipBtn, backBtn);
         break;
       }
 

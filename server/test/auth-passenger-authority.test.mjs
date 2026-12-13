@@ -61,7 +61,7 @@ async function fixture(t, existing = null, { failSession = false } = {}) {
       return { rows: state.sessions.filter(s => s.token_hash === args[0]) };
     }
     // GET /auth/session reads the account's current grants (BD-AUTH-POLICY-01B-B).
-    if (q.startsWith('SELECT id, roles, phone_verified FROM users WHERE id = $1')) {
+    if (q.startsWith('SELECT id, roles, phone_verified, first_name, last_name, display_name FROM users WHERE id = $1')) {
       return { rows: state.user && state.user.id === args[0]
         ? [{ id: state.user.id, roles: structuredClone(state.user.roles), phone_verified: state.user.phone_verified }]
         : [] };

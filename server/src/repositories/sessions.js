@@ -45,16 +45,16 @@ export async function resetLiveSessionsActiveRole(db, userId, fromRole, toRole) 
   return rowCount;
 }
 
-// The active-role switch (BD-AUTH-POLICY-01B-B): row-lock ONE session if it is still live, on
-// the switch's transaction client. null when it was revoked or expired in the meantime.
+// Check the database clock AFTER acquiring the lock: a profile/role write can
+// wait behind a concurrent transaction past expiry. now() is the start of our transaction.
 export async function lockLiveSessionById(db, sessionId) {
   const { rows } = await db.query(
-    `SELECT id, user_id, active_role, phone_verified
-       FROM auth_session
-      WHERE id = $1
-        AND revoked_at IS NULL
-        AND (expires_at IS NULL OR expires_at > now())
-      FOR UPDATE`,
+    `WITH locked AS MATERIALIZED (
+       SELECT id, user_id, active_role, phone_verified, expires_at
+         FROM auth_session WHERE id = $1 AND revoked_at IS NULL FOR UPDATE
+     )
+     SELECT id, user_id, active_role, phone_verified FROM locked
+      WHERE expires_at IS NULL OR expires_at > clock_timestamp()`,
     [sessionId],
   );
   return rows[0] ?? null;

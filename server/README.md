@@ -76,7 +76,7 @@ delivery, operations or activation gap still prevents pilot use.
 
 Current contract notes:
 
-- `GET /api/v1/auth/session` resolves identity from `auth_session` only; it does not read or join `users`.
+- `GET /api/v1/auth/session` resolves identity from a live bearer session and reads current grants and the owner's name from its account row.
 - OTP verification reads the latest live OTP and commits the attempt increment before the success transaction. On a correct code, one transaction consumes the OTP, upserts/verifies the user and inserts the session; the separately committed attempt count persists on failed verification.
 - Order and offer creation require a live authenticated session. They expose `phoneVerified` but do not enforce it yet.
 - Product-route errors use `{ error, code, retryable }`. `GET /api/v1/readyz` is an operational exception: failure is HTTP 503 `{ status: 'degraded', db }` without a machine code.
@@ -85,6 +85,34 @@ Current contract notes:
 The detailed current-state matrix, PWA seams, error-code policy and delivery dependencies
 are governed by
 `docs-site/docs/processes/backend-spine-inspector.md`.
+
+## Own profile name (#1262)
+
+Passenger and Driver share one name per account, not per role, device, phone input or
+session. The existing `users.first_name`, `last_name` and `display_name` columns are
+nullable text. No insert, migration or backfill is needed. OTP proves identity; it
+does not accept profile fields. Telegram's existing fill-if-empty rule is unchanged.
+
+- Read: `GET /api/v1/auth/session` adds `user.profileName: {firstName, lastName, displayName}`
+  for the bearer owner only. A component can be null. Existing first/last names are
+  displayed together; a legacy display-only name is preserved. An entirely unnamed
+  account gets a neutral UI label, never its phone. Anonymous reads still return `{user:null}`.
+- Write: `PUT /api/v1/auth/session/profile-name`, JSON object containing **exactly**
+  `firstName` and `lastName` strings, no query parameters. Reject control characters
+  and unpaired surrogates, normalize to NFC, trim and collapse whitespace. Limits
+  after normalization: first name 1–64 Unicode code points; surname 0–64 (empty
+  stores NULL). The server derives display name; it never accepts an owner, display
+  label, role, grant, phone or verification flag from the client.
+- The transaction locks the account then rechecks its live session. Both must have a
+  verified phone. The last serialized explicit save wins as a whole; repeating the
+  normalized pair is a no-op. Success: 200 `{userId, sessionId, profileName}`.
+  Invalid request: 400 (body over 4 KiB: 413); absent/expired/revoked session: 401; unverified: 403;
+  DB failure: retryable 503. Session and name responses are not HTTP-cacheable.
+- Backend ON: read after login/reload; an explicit edit is a draft until acknowledged
+  for the same owner. Failure keeps a tab-local draft for manual retry. Neither skip,
+  login, nor a legacy device cache uploads a name. Backend OFF retains local editing.
+  Rollback is code-only: older clients ignore the additive read fields; rolling back
+  the endpoint leaves saved names intact and new clients must not report a local save.
 
 ## Public places catalog (BD-ORDERS-PUBLIC-PLACES-01, #1160)
 

@@ -6,6 +6,7 @@
 //   POST /api/v1/auth/otp/verify          -> { token, user }
 //   POST /api/v1/auth/logout              -> { ok: true }
 //   PUT  /api/v1/auth/session/active-role -> { user }   switch THIS session to a granted role
+//   PUT  /api/v1/auth/session/profile-name -> { userId, sessionId, profileName }   own name only
 //   POST /api/v1/auth/telegram            -> { token, user }  Mini App initData (./telegram.js, BD-DOCS-052)
 //
 // Same-account session replacement (docs/driver-role-grant-contract.md §2, CWE-613): verify
@@ -41,7 +42,7 @@ import {
   lockOtpKeys, otpRequestUsage, otpFailedVerifyUsage, deleteOldOtps,
 } from '../../repositories/otps.js';
 import {
-  resolveVerifiedLoginUser, findUserAuthorityById, lockUserForGrant, setUserActiveRole,
+  resolveVerifiedLoginUser, readSessionAccount, lockUserForGrant, setUserActiveRole,
 } from '../../repositories/users.js';
 import {
   insertSession, revokeSessionById, resolveLiveSessionByTokenHash, setSessionActiveRole,
@@ -49,6 +50,7 @@ import {
 } from '../../repositories/sessions.js';
 import { bearerToken } from '../../plugins/auth.js';
 import { registerTelegramSignIn } from './telegram.js';
+import { profileNameOf, profileNameSchema, registerProfileName } from './profile-name.js';
 
 const SWITCHABLE_ROLES = ['passenger', 'driver'];
 
@@ -132,6 +134,7 @@ export default async function authService(app) {
                 phoneVerified: { type: 'boolean' },
                 // BD-AUTH-POLICY-01B-B — the account's CURRENT grants (additive field).
                 roles: { type: 'array', items: { type: 'string' } },
+                profileName: profileNameSchema,
               },
             },
           },
@@ -141,6 +144,7 @@ export default async function authService(app) {
   }, async (req, reply) => {
     // Resolve the session lazily — this is one of the few routes that NEEDS the actor, so
     // it opts into the DB lookup (operational/liveness routes never call resolveUser).
+    reply.header('Cache-Control', 'no-store');
     const user = await req.resolveUser();
     // A presented token whose lookup FAILED (DB outage) is a retryable error, NOT a logout
     // — see plugins/auth.js. Anonymous (no token / no live session) stays { user: null }.
@@ -156,12 +160,15 @@ export default async function authService(app) {
     // at once). A failed read is retryable, never a silent "no roles".
     let account;
     try {
-      account = await findUserAuthorityById(app.db, user.userId);
+      account = await readSessionAccount(app.db, user.userId);
     } catch {
       return problem(reply, 503, 'SESSION_LOOKUP_FAILED', 'session lookup failed', true);
     }
-    return { user: { ...user, roles: Array.from(account?.roles ?? []) } };
+    if (!account) return { user: null };
+    return { user: { ...user, roles: Array.from(account.roles ?? []), profileName: profileNameOf(account) } };
   });
+
+  registerProfileName(app, problem);
 
   app.register(async logoutApp => {
     // Only logout accepts zero-byte JSON framing; non-empty JSON uses Fastify's parser.
