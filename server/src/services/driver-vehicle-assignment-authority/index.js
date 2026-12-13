@@ -123,10 +123,9 @@ async function guardSelectionMutation(client, driverId) {
 // reject (frozen Invariant 9). Only then the write. Every early return is a lock/read only,
 // so ZERO selection writes on any rejection.
 //
-// opts.resolveVehicleBlockState — the injected internal block-state resolver (see
-// domain/assignment-usability.js). Omitted -> defaultResolveVehicleBlockState, which always
-// answers UNKNOWN today -> this returns ASSIGNMENT_STATE_UNKNOWN, fail-closed, exactly like
-// openDriverShift with no resolver wired in.
+// The composed Backend's block-state read takes precedence over any caller option. An
+// uncomposed internal client may explicitly inject its own trusted dependency; absent
+// both, it keeps the frozen ASSIGNMENT_STATE_UNKNOWN fallback.
 //
 // Result: { ok: true, code: 'SELECTED', selection } on a real transition;
 // { ok: true, code: 'ALREADY_SELECTED', selection, idempotent: true } on the no-op; otherwise
@@ -136,7 +135,7 @@ async function guardSelectionMutation(client, driverId) {
 // openDriverShift's own vocabulary for the shared usability decision — not a parallel one.
 // -----------------------------------------------------------------------------------------
 export async function setDriverSelection(db, driverId, { assignmentId }, opts = {}) {
-  const { resolveVehicleBlockState = defaultResolveVehicleBlockState } = opts;
+  const resolveVehicleBlockState = db.resolveVehicleBlockState ?? opts.resolveVehicleBlockState ?? defaultResolveVehicleBlockState;
   return db.tx(async (client) => {
     const lockedDriverId = await lockDriverAuthority(client, driverId);
     if (!lockedDriverId) return { ok: false, code: 'DRIVER_NOT_FOUND' };

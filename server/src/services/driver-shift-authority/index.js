@@ -34,7 +34,7 @@ import { findActiveRideForDriver } from '../../repositories/rides.js';
 // injected block-state resolver. Both moved to domain/assignment-usability.js in
 // BD-DRIVER-SHIFT-AUTHORITY-01C-A so the driver-initiated selection-mutation service
 // (services/driver-vehicle-assignment-authority/index.js) composes the SAME decision from ONE
-// copy — behaviour reached from here is byte-for-byte unchanged.
+// copy. Shift-open uses the composed Backend read; reconciliation is not activated here.
 import { decideAssignmentUsability, defaultResolveVehicleBlockState } from '../../domain/assignment-usability.js';
 
 // Re-exported unchanged so existing importers (test/driver-shift-authority.test.mjs) keep
@@ -53,7 +53,7 @@ export { defaultResolveVehicleBlockState };
 // surrounding transaction on a rejection is harmless — nothing durable changes.
 // -----------------------------------------------------------------------------------------
 export async function openDriverShift(db, driverId, opts = {}) {
-  const { resolveVehicleBlockState = defaultResolveVehicleBlockState } = opts;
+  const resolveVehicleBlockState = db.resolveVehicleBlockState ?? opts.resolveVehicleBlockState ?? defaultResolveVehicleBlockState;
   return db.tx(async (client) => {
     const lockedDriverId = await lockDriverAuthority(client, driverId);
     if (!lockedDriverId) return { ok: false, code: 'DRIVER_NOT_FOUND' };

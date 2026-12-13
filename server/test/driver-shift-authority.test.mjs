@@ -461,7 +461,7 @@ test('openDriverShift: ASSIGNMENT_STATE_UNKNOWN with the default resolver (no bl
   assert.equal((await db.query(`SELECT count(*) FROM driver_shift WHERE driver_id = $1`, [driver])).rows[0].count, '0');
 });
 
-test('defaultResolveVehicleBlockState always answers UNKNOWN (no authoritative block-state storage exists yet)', { skip: SKIP }, async () => {
+test('defaultResolveVehicleBlockState always answers UNKNOWN for an uncomposed consumer', { skip: SKIP }, async () => {
   assert.equal(await defaultResolveVehicleBlockState(randomUUID(), null), 'UNKNOWN');
 });
 

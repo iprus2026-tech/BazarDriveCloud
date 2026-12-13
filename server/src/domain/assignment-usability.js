@@ -16,8 +16,8 @@
 // an INJECTED server resolver, never client input.
 
 // resolveVehicleBlockState is an INJECTED, internal server dependency — never client input.
-// The default implementation always returns 'UNKNOWN' (there is no authoritative block-state
-// resolver wired in yet); tests may supply a deterministic resolver to exercise the
+// The fallback for an uncomposed consumer always returns 'UNKNOWN'. The Backend binds
+// its authoritative read at composition time; dark-seam tests may supply a resolver for the
 // UNBLOCKED / BLOCKED / UNKNOWN paths. Its absence/error must yield an UNKNOWN decision with
 // zero durable writes — callers below never let a thrown/rejected resolver escape as an
 // uncaught error into a partially-decided state.

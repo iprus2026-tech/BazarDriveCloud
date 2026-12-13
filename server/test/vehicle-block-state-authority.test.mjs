@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import pg from 'pg';
 import { loadConfig } from '../src/config.js';
 import { buildApp } from '../src/server.js';
-import { createAssignment } from '../src/repositories/vehicle_driver_assignments.js';
+import { createAssignment, revokeAssignment } from '../src/repositories/vehicle_driver_assignments.js';
+import { readSelection } from '../src/repositories/driver_active_vehicle.js';
+import { findOpenShiftForDriver } from '../src/repositories/driver_shifts.js';
 import { lockVehicleById } from '../src/repositories/vehicles.js';
 import { applyVehicleBlock, liftVehicleBlock, resolveVehicleBlockState } from '../src/services/vehicle-block-state-authority/index.js';
+import { setDriverSelection } from '../src/services/driver-vehicle-assignment-authority/index.js';
+import { openDriverShift } from '../src/services/driver-shift-authority/index.js';
 
 const connectionString = process.env.DATABASE_URL;
 const dbTest = { skip: !connectionString && 'DATABASE_URL not set' };
 const safety = (_client, scope) => scope.blockReason === 'SAFETY_HOLD' ? { serviceId: 'test-safety' } : null;
 const regulator = (_client, scope) => scope.blockReason === 'REGULATORY_HOLD' ? { serviceId: 'test-regulator' } : null;
+
+async function grantOwnerVehicle(client, driverId, { archived = false, endsAt = null } = {}) {
+  const { rows: [vehicle] } = await client.query(
+    "INSERT INTO vehicles (owner_user_id, model, archived) VALUES ($1,'Test vehicle',$2) RETURNING id", [driverId, archived]);
+  const assignment = await createAssignment(client, {
+    vehicleId: vehicle.id, driverId, assignedByUserId: driverId, assignmentType: 'OWNER', startsAt: new Date(0), endsAt,
+  });
+  return { vehicleId: vehicle.id, assignmentId: assignment.id };
+}
 
 async function fixture(t) {
   const app = await buildApp({ config: loadConfig({ NODE_ENV: 'test', DATABASE_URL: connectionString }) });
@@ -31,12 +46,7 @@ async function fixture(t) {
     const { rows: [driver] } = await client.query(
       "INSERT INTO users (roles, active_role) VALUES (ARRAY['driver'], 'driver') RETURNING id");
     driverId = driver.id;
-    const { rows: [vehicle] } = await client.query(
-      "INSERT INTO vehicles (owner_user_id, model) VALUES ($1,'Test vehicle') RETURNING id", [driverId]);
-    const assignment = await createAssignment(client, {
-      vehicleId: vehicle.id, driverId, assignedByUserId: driverId, assignmentType: 'OWNER', startsAt: new Date(0),
-    });
-    return { db, driverId, vehicleId: vehicle.id, assignmentId: assignment.id };
+    return { db, driverId, ...await grantOwnerVehicle(client, driverId) };
   });
 }
 
@@ -89,4 +99,151 @@ test('independent holds: concurrent applies, duplicate, domain-scoped lift and r
   assert.equal(rows.length, 3);
   assert.equal(rows.filter(row => row.status === 'ACTIVE').length, 1);
   assert.ok(rows.every(row => row.applied_by_user_id === null && row.applied_by_service_id));
+});
+
+test('composed Backend: selection, switch and shift-open consume the locked vehicle, never a supplied verdict', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  const second = await db.tx(c => grantOwnerVehicle(c, driverId));
+  const selected = await setDriverSelection(db, driverId, { assignmentId });
+  assert.equal(selected.code, 'SELECTED');
+  const before = await readSelection(db, driverId);
+  assert.equal(before.assignment_id, assignmentId);
+  assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'ALREADY_SELECTED');
+  assert.deepEqual(await readSelection(db, driverId), before);
+
+  await applyVehicleBlock(db, { vehicleId: second.vehicleId, blockReason: 'SAFETY_HOLD' }, safety);
+  const spoof = { vehicleId, blockState: 'UNBLOCKED', resolveVehicleBlockState: () => 'UNBLOCKED' };
+  const refused = { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' };
+  assert.deepEqual(await setDriverSelection(db, driverId, { ...spoof, assignmentId: second.assignmentId }, spoof), refused);
+  assert.deepEqual(await readSelection(db, driverId), before);
+  const hold = await applyVehicleBlock(db, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety);
+  assert.deepEqual(await openDriverShift(db, driverId, spoof), refused);
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+  await liftVehicleBlock(db, { blockId: hold.blockId }, safety);
+  const opened = await openDriverShift(db, driverId);
+  assert.equal(opened.code, 'OPENED');
+  assert.equal(opened.shift.vehicle_id, vehicleId);
+  assert.equal(opened.shift.assignment_id, assignmentId);
+  assert.equal((await openDriverShift(db, driverId)).shift.id, opened.shift.id);
+  assert.equal((await setDriverSelection(db, driverId, second)).code, 'DRIVER_SHIFT_OPEN');
+  assert.deepEqual(await readSelection(db, driverId), before);
+});
+
+test('foreign, revoked, elapsed and archived targets cannot replace a valid selection', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  const foreign = await fixture(t);
+  assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+  const before = await readSelection(db, driverId);
+  assert.equal((await setDriverSelection(db, driverId, foreign)).code, 'ASSIGNMENT_DRIVER_MISMATCH');
+  const revoked = await db.tx(c => grantOwnerVehicle(c, driverId));
+  await revokeAssignment(db, revoked.assignmentId);
+  const expired = await db.tx(c => grantOwnerVehicle(c, driverId, { endsAt: new Date(1000) }));
+  const archived = await db.tx(c => grantOwnerVehicle(c, driverId, { archived: true }));
+  for (const [target, reason] of [[revoked, 'REVOKED'], [expired, 'ELAPSED'], [archived, 'ARCHIVED']]) {
+    assert.deepEqual(await setDriverSelection(db, driverId, target), { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason });
+  }
+  await db.query('UPDATE vehicles SET archived=true WHERE id=$1', [vehicleId]);
+  assert.deepEqual(await openDriverShift(db, driverId), { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'ARCHIVED' });
+  assert.deepEqual(await readSelection(db, driverId), before);
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+});
+
+// Keep the real composed read authority, but control the transaction lifetime/lock timeout
+// in these integration tests. No test resolver, synthetic verdict or direct selection write.
+function within(db, client) {
+  return { ...db, tx: fn => fn(client) };
+}
+
+test('real block-table read timeout: both operations return UNKNOWN, with no durable changes; retry succeeds', dbTest, async t => {
+  const { db, driverId, assignmentId } = await fixture(t);
+  const second = await db.tx(c => grantOwnerVehicle(c, driverId));
+  assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+  const before = await readSelection(db, driverId);
+  const timed = fn => db.tx(async client => {
+    await client.query("SET LOCAL lock_timeout = '150ms'");
+    return fn(within(db, client));
+  });
+  await db.tx(async holder => {
+    await holder.query('LOCK TABLE vehicle_operational_block IN ACCESS EXCLUSIVE MODE');
+    const refused = { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
+    assert.deepEqual(await timed(reader => setDriverSelection(reader, driverId, second)), refused);
+    assert.deepEqual(await timed(reader => openDriverShift(reader, driverId)), refused);
+  });
+  assert.deepEqual(await readSelection(db, driverId), before);
+  assert.equal(await findOpenShiftForDriver(db, driverId), null);
+  assert.equal((await openDriverShift(db, driverId)).code, 'OPENED');
+});
+
+test('apply and lift: vehicle row is the first lock; lift locks only the targeted hold next', dbTest, async t => {
+  const { db, vehicleId } = await fixture(t);
+  const locks = [];
+  const traced = { tx: fn => db.tx(client => fn({ query(sql, params) {
+    if (/FOR UPDATE/i.test(sql)) locks.push(sql.match(/FROM\s+(?:public\.)?(\w+)/i)[1]);
+    return client.query(sql, params);
+  } })) };
+  const hold = await applyVehicleBlock(traced, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety);
+  assert.deepEqual(locks, ['vehicles']);
+  locks.length = 0;
+  assert.equal((await liftVehicleBlock(traced, { blockId: hold.blockId }, safety)).code, 'LIFTED');
+  assert.deepEqual(locks, ['vehicles', 'vehicle_operational_block']);
+});
+
+// Two real PG sessions. The waiter starts its transaction BEFORE the winner, exercising
+// the old-now() case in #973 R1. Observe the actual lock dependency, not just a pending
+// Promise after a sleep. Release the winner even when the observation/assertion fails.
+async function orderedRace(db, winner, waiter) {
+  const a = new pg.Client({ connectionString });
+  const b = new pg.Client({ connectionString });
+  try {
+    await a.connect();
+    await b.connect();
+    await b.query('BEGIN');
+    await b.query("SET LOCAL lock_timeout = '12s'");
+    await a.query('BEGIN');
+    const first = await winner(within(db, a));
+    const pending = Promise.allSettled([waiter(within(db, b))]);
+    try {
+      const deadline = Date.now() + 8000;
+      for (;;) {
+        const { rows: [row] } = await db.query('SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS waiting', [a.processID, b.processID]);
+        if (row.waiting) break;
+        assert.ok(Date.now() < deadline, 'second operation did not block on the first transaction');
+        await delay(20);
+      }
+    } finally { await a.query('COMMIT'); }
+    const [second] = await pending;
+    if (second.status === 'rejected') throw second.reason;
+    await b.query('COMMIT');
+    return [first, second.value];
+  } finally {
+    // Closing a session also rolls back a transaction left open by a failed assertion.
+    await Promise.all([a.end(), b.end()]);
+  }
+}
+
+for (const operation of ['selection', 'shift-open']) {
+  test(`apply commits first: waiting ${operation} sees the new hold and writes nothing`, dbTest, async t => {
+    const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+    if (operation === 'shift-open') assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+    const before = await readSelection(db, driverId);
+    const [hold, refused] = await orderedRace(db,
+      writer => applyVehicleBlock(writer, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety),
+      reader => operation === 'selection' ? setDriverSelection(reader, driverId, { assignmentId }) : openDriverShift(reader, driverId));
+    assert.equal(hold.code, 'APPLIED');
+    assert.deepEqual(refused, { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+    assert.deepEqual(await readSelection(db, driverId), before);
+    assert.equal(await findOpenShiftForDriver(db, driverId), null);
+  });
+}
+
+test('open commits first: later apply does not close the shift or reset its selected assignment', dbTest, async t => {
+  const { db, driverId, vehicleId, assignmentId } = await fixture(t);
+  assert.equal((await setDriverSelection(db, driverId, { assignmentId })).code, 'SELECTED');
+  const [opened, hold] = await orderedRace(db, reader => openDriverShift(reader, driverId),
+    writer => applyVehicleBlock(writer, { vehicleId, blockReason: 'SAFETY_HOLD' }, safety));
+  assert.equal(opened.code, 'OPENED');
+  assert.equal(hold.code, 'APPLIED');
+  assert.deepEqual(await openDriverShift(db, driverId), { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: 'BLOCKED' });
+  assert.equal((await findOpenShiftForDriver(db, driverId)).id, opened.shift.id);
+  assert.equal((await readSelection(db, driverId)).assignment_id, assignmentId);
 });

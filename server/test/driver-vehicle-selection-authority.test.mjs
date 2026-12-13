@@ -53,11 +53,8 @@ const APP_CONFIG = {
   redisUrl: '', s3: { endpoint: '', bucket: '', accessKeyId: '', secretAccessKey: '' },
 };
 
-// The injected resolver every "should succeed under existing rules" path needs — with no
-// authoritative block-state source wired in, the default resolver answers UNKNOWN and every
-// select/switch fails closed to ASSIGNMENT_STATE_UNKNOWN (identical to openDriverShift). Tests
-// that want a genuine USABLE verdict inject UNBLOCKED, exactly as driver-shift-authority
-// .test.mjs's own `usable` constant does.
+// For uncomposed transaction fixtures only. Calls on buildApp().db use the real authority
+// even if this test option is supplied.
 const usable = { resolveVehicleBlockState: async () => 'UNBLOCKED' };
 
 async function beginTxn(t) {
