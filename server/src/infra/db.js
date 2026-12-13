@@ -668,7 +668,12 @@ async function dbPlugin(app, opts) {
                  AND a.attname = 'previous_terms_at'
             )
             ) AS ok`,
-      );
+      ).catch(error => {
+        // PostgreSQL can deny schema lookup before evaluating the catalog predicates.
+        // The connection is up, but this role cannot use the required schema.
+        if (error.code === '42501') return { rows: [] };
+        throw error;
+      });
       return rows[0]?.ok === true;
     },
   };
