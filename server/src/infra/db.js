@@ -3,10 +3,12 @@
 // for any future DB engine change). ACTIVE in Phase 1 (ADR BD-DOCS-041). The Pool is
 // lazy — constructing it does not connect — so buildApp() is testable with no live
 // database; the first query (or /readyz) opens a connection.
+import { readFileSync } from 'node:fs';
 import fp from 'fastify-plugin';
 import pg from 'pg';
 
 const { Pool } = pg;
+const vehicleBlockSchema = readFileSync(new URL('./vehicle-block-schema.sql', import.meta.url), 'utf8');
 
 async function dbPlugin(app, opts) {
   const pool = new Pool({
@@ -60,9 +62,8 @@ async function dbPlugin(app, opts) {
     // with 0001-0006 and not 0007 must already report schema-incomplete.
     //
     // 0009 (BD-MERCHANT-IDENTITY-CONTACT-AUTHORITY-01B) extends schema completeness to the
-    // Merchant Identity/Contact dark authority. 0008 remains reserved by the frozen vehicle
-    // block-state contract and is intentionally untouched/absent in this slice; numbering gaps
-    // do not weaken readiness because the actual load-bearing 0009 objects are checked directly.
+    // Merchant Identity/Contact dark authority. 0008 now supplies the independent vehicle
+    // block authority; a database with all later migrations but without 0008 is not ready.
     //
     // 0010 (BD-AUTH-POLICY-01B-A) — driver_enrollments backs the LIVE /api/v1/drivers routes,
     // so a database with 0001-0009 and not 0010 must report schema-incomplete, checked
@@ -80,6 +81,7 @@ async function dbPlugin(app, opts) {
     async ready() {
       const { rows } = await pool.query(
         `SELECT to_regclass('public.auth_session') IS NOT NULL
+            AND (${vehicleBlockSchema})
             AND EXISTS (
               SELECT 1
                 FROM pg_class c
@@ -456,8 +458,7 @@ async function dbPlugin(app, opts) {
                       AND t.tgname = 'trg_driver_documents_updated_at'
                       AND NOT t.tgisinternal
                  )
-            -- 0009 (BD-MERCHANT-IDENTITY-CONTACT-AUTHORITY-01B) — 0008 is intentionally
-            -- reserved by the frozen vehicle block-state contract and may not exist yet.
+            -- 0009 (BD-MERCHANT-IDENTITY-CONTACT-AUTHORITY-01B).
             -- Merchant authority is still a readiness dependency once 0009 is present: the
             -- dark seam must never be wired later against a same-named-but-wrong-shape schema.
             AND EXISTS (

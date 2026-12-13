@@ -184,8 +184,9 @@ jobs:
             "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relname='driver_documents' and t.tgname='trg_driver_documents_guard_immutability' and not t.tgisinternal" | grep -qx 1
           psql -v ON_ERROR_STOP=1 -tAc \
             "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relname='driver_documents' and t.tgname='trg_driver_documents_updated_at' and not t.tgisinternal" | grep -qx 1
-          # BD-MERCHANT-IDENTITY-CONTACT-AUTHORITY-01B (0009). 0008 is intentionally
-          # reserved by the frozen vehicle block-state contract and is untouched here.
+          # 0008: same by-name constraint, FK-column, index and trigger checks as /readyz.
+          psql -X -v ON_ERROR_STOP=1 -At -f server/src/infra/vehicle-block-schema.sql | grep -qx t
+          # BD-MERCHANT-IDENTITY-CONTACT-AUTHORITY-01B (0009).
           psql -v ON_ERROR_STOP=1 -tAc \
             "select count(*) from information_schema.tables where table_schema='public' and table_type='BASE TABLE' and table_name in ('merchants','merchant_memberships','merchant_locations','external_contact_identities','merchant_contact_bindings')" | grep -qx 5
           psql -v ON_ERROR_STOP=1 -tAc \
@@ -324,12 +325,28 @@ jobs:
       - run: npm ci
       # Supply-chain gate (ADR BD-DOCS-041 §Consequences: "npm audit in server-ci.yml").
       - run: npm audit --omit=dev --audit-level=moderate
-      # Prove readiness fails closed on the immediately preceding installed schema. 0008 is
-      # reserved by the frozen vehicle block-state contract but does not exist in this branch;
-      # therefore 0001..0007 are the complete physical pre-0009 schema today.
-      - name: Apply pre-merchant-authority migrations (0001-0007) and assert readiness is incomplete
+      - name: Assert readiness fails with all migrations except vehicle block authority (0008)
         run: |
-          for f in migrations/0001_*.sql migrations/0002_*.sql migrations/0003_*.sql migrations/0004_*.sql migrations/0005_*.sql migrations/0006_*.sql migrations/0007_*.sql; do
+          createdb --maintenance-db="$DATABASE_URL" vehicle_block_pre0008
+          export DATABASE_URL="${DATABASE_URL%/*}/vehicle_block_pre0008"
+          for f in migrations/*.sql; do
+            [[ "$f" == migrations/0008_* ]] || psql -X -v ON_ERROR_STOP=1 -q "$DATABASE_URL" -f "$f"
+          done
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { buildApp } from './src/server.js';
+          const app = await buildApp();
+          try {
+            const response = await app.inject({ method: 'GET', url: '/api/v1/readyz' });
+            assert.equal(response.statusCode, 503);
+            assert.deepEqual(response.json(), { status: 'degraded', db: 'schema-incomplete' });
+          } finally {
+            await app.close();
+          }
+          NODE
+      - name: Apply pre-merchant-authority migrations (0001-0008) and assert readiness is incomplete
+        run: |
+          for f in migrations/000[1-8]_*.sql; do
             psql -v ON_ERROR_STOP=1 -q "$DATABASE_URL" -f "$f"
           done
           node --input-type=module <<'NODE'
