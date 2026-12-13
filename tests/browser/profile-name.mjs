@@ -140,8 +140,14 @@ async function newTab(send, hash) {
         + (notifyInput ? 'e.dispatchEvent(new Event("input",{bubbles:true}));' : '') + '})()');
     },
     hash: value => evaluate('location.hash=' + JSON.stringify(value)),
-    value: selector => evaluate(element(selector) + '?.value'),
-    text: selector => evaluate(element(selector) + '?.textContent.trim()'),
+    async value(selector) {
+      await visible(selector);
+      return evaluate(element(selector) + '.value');
+    },
+    async text(selector) {
+      await visible(selector);
+      return evaluate(element(selector) + '.textContent.trim()');
+    },
     draft: () => evaluate('sessionStorage.getItem(' + JSON.stringify(draftKey) + ')'),
   };
 }
@@ -211,9 +217,9 @@ async function exercise(send) {
   assert.equal(writes.length, 3);
   console.log('PASS two tabs: Driver -> Passenger account switch removes the old draft without uploading it');
 
-  await until(() => a.evaluate("caches.keys().then(keys=>keys.includes('bazardrive-v441'))"), 'v441 cache');
-  assert.ok(await a.evaluate("caches.open('bazardrive-v441').then(c=>c.keys()).then(rs=>rs.some(r=>r.url.endsWith('/src/screens/onboarding.js')) && !rs.some(r=>new URL(r.url).pathname.startsWith('/api/')))"));
-  console.log('PASS Service Worker v441 precaches the editor, not API replies');
+  await until(() => a.evaluate("caches.keys().then(keys=>keys.includes('bazardrive-v442'))"), 'v442 cache');
+  assert.ok(await a.evaluate("caches.open('bazardrive-v442').then(c=>c.keys()).then(rs=>rs.some(r=>r.url.endsWith('/src/screens/onboarding.js')) && !rs.some(r=>new URL(r.url).pathname.startsWith('/api/')))"));
+  console.log('PASS Service Worker v442 precaches the editor, not API replies');
 }
 
 async function signInVerifyOnly(tab) {

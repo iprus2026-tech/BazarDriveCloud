@@ -2785,6 +2785,8 @@ async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
   for (const path of ['/profile', '/feed']) router.register(path, () => new dom.Element('article'));
   fixture.login = async () => {
     input('ob-phone-input', phone.slice(-10)); await click('ob-next');
+    assert.equal(node('ob-otp-input').getAttribute('maxlength'), '4');
+    assert.equal(node('ob-otp-input').getAttribute('aria-label'), 'Код подтверждения из 4 цифр');
     input('ob-otp-input', '1234'); await click('ob-next');
     assert.ok(node('ob-firstname'), 'fresh OTP + session read opens the name step');
   };

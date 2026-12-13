@@ -294,15 +294,15 @@ function renderPhone(draft, step, total) {
   `;
 }
 
-function renderOTP(draft, step, total) {
+function renderOTP(phone, codeLength, step, total) {
   return `
     ${renderHeader(true, step, total)}
     <div class="ob-scroll">
       <h1 class="ob-title">Введите код</h1>
-      <p class="ob-subtitle">Код отправлен на номер ${formatPhoneDisplay(draft.phone)}</p>
+      <p class="ob-subtitle">Код отправлен на номер ${formatPhoneDisplay(phone)}</p>
       <div class="ob-otp-wrap">
         <div class="ob-otp-boxes" aria-label="Поля ввода кода">
-          ${Array.from({ length: draft.otpLen || 6 }, (_, i) =>
+          ${Array.from({ length: codeLength }, (_, i) =>
             `<div class="ob-otp-box" id="ob-otp-box-${i}" aria-hidden="true"></div>`
           ).join('')}
         </div>
@@ -310,9 +310,9 @@ function renderOTP(draft, step, total) {
                id="ob-otp-input"
                type="tel"
                inputmode="numeric"
-               maxlength="${draft.otpLen || 6}"
+               maxlength="${codeLength}"
                autocomplete="one-time-code"
-               aria-label="Код подтверждения из ${draft.otpLen || 6} цифр">
+               aria-label="Код подтверждения из ${codeLength} цифр">
       </div>
       <p class="ob-otp-resend">
         ${SVG_CLOCK}
@@ -601,6 +601,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
 
   let step = 0;
   let otpAdvanceTimer = null;
+  let codeLength = OTP_DEFAULT_LENGTH; // protocol state, never part of the editable form draft
   let otpSubmitting = false;
   let verifiedResponseReceived = recoveredLogin !== null;
   let passengerIdentity = nameOnly ? sessionUser : recoveredLogin?.user ?? null;
@@ -696,7 +697,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     if (!ownsAttempt(attempt) || !attempt.requested) return;
     const otpInput = root.querySelector('#ob-otp-input');
     const nextBtn  = root.querySelector('#ob-next');
-    const code = otpInput ? otpInput.value.replace(/\D/g, '').slice(0, draft.otpLen || 6) : '';
+    const code = otpInput ? otpInput.value.replace(/\D/g, '').slice(0, codeLength) : '';
     const phone = attempt.phone;
     // Disable the field + button while the verify is in flight so an edit can't reset the
     // re-entrancy guard and fire a DUPLICATE verify (which would burn a server attempt).
@@ -1197,7 +1198,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     switch (name) {
       case 'role':    root.innerHTML = renderRole(draft, step, total);    break;
       case 'phone':   root.innerHTML = renderPhone(draft, step, total);   break;
-      case 'otp':     root.innerHTML = renderOTP(draft, step, total);     break;
+      case 'otp':     root.innerHTML = renderOTP(draft.phone, codeLength, step, total); break;
       case 'profile': {
         const account = user.get();
         if (isBackendEnabled()) {
@@ -1245,10 +1246,16 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       setStepError('Есть несохранённый черновик. Проверьте имя перед сохранением.');
     }
 
-    function onInput(key, value) {
-      if (!mounted() || busy || value === draft[key]) return;
+    function onInput(field) {
+      if (!mounted() || busy) return;
       // An input event for ONE field is not consent to a silent fill of the other.
-      draft[key] = value;
+      if (field === first) {
+        if (draft.firstName === first.value) return;
+        draft.firstName = first.value;
+      } else {
+        if (draft.lastName === last.value) return;
+        draft.lastName = last.value;
+      }
       if (backend && ownsSession()) {
         if (changed()) keepNameDraft(owner.userId, draft);
         else clearNameDraft();
@@ -1259,8 +1266,8 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       nextBtn.textContent = changed() || nameOnly ? saveLabel : 'Продолжить';
       setStepError('');
     }
-    first.addEventListener('input', () => onInput('firstName', first.value));
-    last.addEventListener('input', () => onInput('lastName', last.value));
+    first.addEventListener('input', () => onInput(first));
+    last.addEventListener('input', () => onInput(last));
     function reauthenticate() {
       if (!mounted() || busy) return;
       if (nameOnly) go('/onboarding?step=phone');
@@ -1450,7 +1457,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
             if (!ownsAttempt(attempt)) return;
             attempt.requested = true;
             // Match the UI to the server's code length (#1143: codeLength, then devCode, then 6).
-            draft.otpLen = otpLengthFrom(resp);
+            codeLength = otpLengthFrom(resp);
             next();
           } catch (err) {
             if (!ownsAttempt(attempt)) return;
@@ -1471,22 +1478,21 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
       case 'otp': {
         const otpInput = root.querySelector('#ob-otp-input');
         if (otpInput) {
-          const otpLen = draft.otpLen || 6;
           otpInput.addEventListener('input', () => {
             setStepError(''); // editing the code clears any prior inline error (mirrors the phone step)
-            const val = otpInput.value.replace(/\D/g, '').slice(0, otpLen);
+            const val = otpInput.value.replace(/\D/g, '').slice(0, codeLength);
             otpInput.value = val;
-            for (let i = 0; i < otpLen; i++) {
+            for (let i = 0; i < codeLength; i++) {
               const box = root.querySelector(`#ob-otp-box-${i}`);
               if (!box) continue;
               box.textContent = val[i] ?? '';
               box.classList.toggle('ob-otp-box--filled', Boolean(val[i]));
-              box.classList.toggle('ob-otp-box--active', i === val.length && val.length < otpLen);
+              box.classList.toggle('ob-otp-box--active', i === val.length && val.length < codeLength);
             }
-            if (nextBtn) nextBtn.disabled = val.length !== otpLen;
+            if (nextBtn) nextBtn.disabled = val.length !== codeLength;
             clearOtpAdvanceTimer();
-            if (val.length < otpLen) otpSubmitting = false;
-            if (val.length === otpLen) {
+            if (val.length < codeLength) otpSubmitting = false;
+            if (val.length === codeLength) {
               // Full-length code: auto-advance exactly once (mock accepts any digits; backend verifies).
               otpSubmitting = false;
               otpAdvanceTimer = setTimeout(advanceFromOtpOnce, 320);
@@ -1498,8 +1504,8 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
           otpInput.focus();
         }
         if (nextBtn) nextBtn.addEventListener('click', () => {
-          const val = otpInput ? otpInput.value.replace(/\D/g, '').slice(0, draft.otpLen || 6) : '';
-          if (val.length !== (draft.otpLen || 6)) return;
+          const val = otpInput ? otpInput.value.replace(/\D/g, '').slice(0, codeLength) : '';
+          if (val.length !== codeLength) return;
           advanceFromOtpOnce();
         });
         break;
