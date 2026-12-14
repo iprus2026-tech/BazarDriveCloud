@@ -181,9 +181,11 @@ export function getTelegramInitData() {
 export function clearTelegramInitData() {
   initDataInMemory = null;
   try {
-    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(INIT_DATA_KEY);
+    if (typeof sessionStorage === 'undefined') return true;
+    sessionStorage.removeItem(INIT_DATA_KEY);
+    return sessionStorage.getItem(INIT_DATA_KEY) === null;
   } catch {
-    // fail soft — same posture as the other session-scoped stores.
+    return false;
   }
 }
 

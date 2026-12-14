@@ -7,6 +7,7 @@
 // intentionally dropped.
 
 import { go } from './router.js';
+import { localDataAvailable } from './state.js';
 import { escapeHtml } from './util.js';
 import { readRideHistoryStatus } from './ride_history.js';
 import { buildRepeatRouteDraft, writeRepeatRouteDraft } from './repeat_route.js';
@@ -106,6 +107,7 @@ function readFavoriteStore() {
 }
 
 function writeFavoriteStore(list) {
+  if (!localDataAvailable()) return false;
   try {
     if (typeof localStorage === 'undefined') return false;
     localStorage.setItem(FAVORITE_ROUTES_KEY, JSON.stringify(list));
@@ -170,6 +172,7 @@ function saveFavoriteRouteLabel(id, rawLabel) {
 }
 
 export function loadFavoriteRoutes() {
+  if (!localDataAvailable()) return [];
   return readFavoriteStore().map(sanitizeFavorite).filter(Boolean);
 }
 
@@ -517,6 +520,7 @@ function enhanceComposerNotice() {
 function scheduleEnhance() {
   clearTimeout(enhanceTimer);
   enhanceTimer = setTimeout(() => {
+    if (!localDataAvailable()) return;
     enhanceProfile();
     enhanceComposerNotice();
   }, 0);

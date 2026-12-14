@@ -10,6 +10,7 @@ import { loadRideHistory } from './ride_history.js';
 // in WITHOUT changing any screen call site. (No circular import: api_config has no imports;
 // api_client imports only api_config.)
 import { isBackendEnabled } from './api_config.js';
+import { captureAccountEffect, localDataAvailable } from './state.js';
 import { apiFetch, ApiError } from './api_client.js';
 import { reconcileResponsesAfterOrderEdit } from './response_store.js';
 
@@ -18,6 +19,12 @@ import { reconcileResponsesAfterOrderEdit } from './response_store.js';
 // All mock posts in this file are seed data from other authors; only
 // posts created via createFeedPost() carry the local-user marker.
 export const LOCAL_USER_ID = 'local-user';
+
+function requireCurrentEffect(isCurrent) {
+  if (!isCurrent()) {
+    throw new ApiError({ status: 0, code: 'AUTH_STALE', retryable: false, message: 'account changed' });
+  }
+}
 
 // ── Feed V2 mock data ──────────────────────────────────────────
 export const FEED_POSTS_V2 = [
@@ -525,7 +532,7 @@ const RIDE_ORDERS_KEY = 'bazardrive.ride_orders.v1';
 
 function loadRideOrdersRaw() {
   try {
-    if (typeof localStorage === 'undefined') return [];
+    if (typeof localStorage === 'undefined' || !localDataAvailable()) return [];
     const raw = localStorage.getItem(RIDE_ORDERS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
@@ -537,7 +544,7 @@ function loadRideOrdersRaw() {
 
 function persistRideOrders(list) {
   try {
-    if (typeof localStorage === 'undefined') return;
+    if (typeof localStorage === 'undefined' || !localDataAvailable()) return;
     localStorage.setItem(RIDE_ORDERS_KEY, JSON.stringify(list));
   } catch {
     // fail soft
@@ -611,6 +618,7 @@ export async function createRideOrder(input = {}) {
   // id/passenger.isCurrentUser/etc.). A rejected POST propagates to the caller (handlePublish
   // surfaces it, no success card). When the backend is OFF (or localOnly) this is the local-mock path.
   if (isBackendEnabled() && !localOnly) {
+    const isCurrent = captureAccountEffect();
     const r = await apiFetch('/orders', {
       method: 'POST',
       body: {
@@ -632,6 +640,7 @@ export async function createRideOrder(input = {}) {
     // Bridge the server order into the local store (transitional) so local reads — getOrderById /
     // the passenger's own feed / the post-create /responses CTA — find the just-created order until
     // those reads cut over (CUT-4). Cleared on logout with the rest of bazardrive.ride_orders.v1.
+    requireCurrentEffect(isCurrent);
     persistRideOrders([r.order, ...loadRideOrdersRaw()]);
     return r.order;
   }
@@ -820,7 +829,9 @@ export const ORDER_LIFECYCLE_MISMATCH_TEXT = 'Поездка и заказ на 
 export const ORDER_NOT_CANCELABLE = 'ORDER_NOT_CANCELABLE';
 export async function cancelOrderOnBackend(orderId, { signal } = {}) {
   if (isBackendEnabled()) {
+    const isCurrent = captureAccountEffect();
     const r = await apiFetch(`/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST', signal });
+    requireCurrentEffect(isCurrent);
     if (!r || typeof r.order !== 'object' || !r.order || r.order.status !== 'CANCELED') {
       throw new ApiError({ status: 0, code: 'BAD_RESPONSE', retryable: true, message: 'malformed order cancel response' });
     }
@@ -903,7 +914,9 @@ export async function updateOwnOrderTerms(orderId, terms, { signal } = {}) {
   const local = list.find((o) => o && o.id === orderId) || null;
   if (isBackendEnabled()) {
     if (!Object.keys(body).length) return local ? { ...local } : null;
+    const isCurrent = captureAccountEffect();
     const r = await apiFetch(`/orders/${encodeURIComponent(orderId)}`, { method: 'PATCH', body, signal });
+    requireCurrentEffect(isCurrent);
     if (!r || typeof r.order !== 'object' || !r.order || r.order.id !== orderId) {
       throw new ApiError({ status: 0, code: 'BAD_RESPONSE', retryable: true, message: 'malformed order edit response' });
     }

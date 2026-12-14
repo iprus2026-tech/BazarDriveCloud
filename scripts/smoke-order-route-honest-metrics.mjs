@@ -222,7 +222,8 @@ await check('preview OFF: a draft saved with no estimate shows the local estimat
 });
 
 // ── D. order draft ────────────────────────────────────────────────────────────
-function draftHarness({ backend, route, form = null, profile = { name: 'Пассажир', phone: '+79000001005', onboarded: true }, openOrder = null }) {
+function draftHarness({ backend, route, form = null, profile = { name: 'Пассажир', phone: '+79000001005', onboarded: true },
+  openOrder = null, post = async input => ({ id: 'order-1', ...input }) }) {
   const routeEstimateFor = estimateRule(backend);
   const storage = new Map([['bazardrive.route_draft.v1', routeDraft(route)]]);
   if (form) storage.set('bazardrive.order_form.v1', JSON.stringify(form));
@@ -231,13 +232,15 @@ function draftHarness({ backend, route, form = null, profile = { name: 'Пасс
   const timers = [];
   const pending = [];
   const routeQueries = [];
+  let generation = 0;
   const context = baseContext({ backend, storage, navigation, extra: {
+    captureAccountEffect: () => { const current = generation; return () => generation === current; },
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     // #1179 — publishing needs a registered profile; these cases are a signed-up passenger
     // unless a case passes its own profile.
     user: { get: () => profile },
     setPendingAction: (fn) => { pending.push(fn); },
-    createRideOrder: async (input) => { created.push(input); return { id: 'order-1', ...input }; },
+    createRideOrder: async (input) => { created.push(input); return post(input); },
     // #1181 — the user's own still-open order for the drafted route (none unless a case passes one).
     findOwnOpenOrderForRoute: (query) => { routeQueries.push(query); return openOrder; },
     LOCAL_USER_ID: 'u_local',
@@ -258,14 +261,34 @@ function draftHarness({ backend, route, form = null, profile = { name: 'Пасс
     if (commit) await input.fire('change');
     return input;
   }
-  async function publish() {
+  async function publish(afterClick) {
     setBackend(backend);
     await f.$('[data-action="publish"]').fire();
+    afterClick?.();
     while (timers.length) await timers.shift()();
     await flush();
   }
-  return { f, price, typePrice, publish, created, storage, navigation, pending, routeQueries };
+  return { f, price, typePrice, publish, created, storage, navigation, pending, routeQueries,
+    switchAccount: () => { generation++; } };
 }
+
+await check('R2-N2: a switched order form cannot dispatch its timer or clear a successor draft after POST', async () => {
+  for (const beforePost of [true, false]) {
+    let start, release;
+    const started = new Promise(done => { start = done; });
+    const response = new Promise(done => { release = done; });
+    const h = draftHarness({ backend: true, route: OFF_ROUTE, post: () => { start(); return response; } });
+    await h.typePrice('500', true);
+    const replace = () => { h.switchAccount(); h.storage.set('bazardrive.order_form.v1', 'new-owner-draft'); };
+    const pending = h.publish(beforePost ? replace : undefined);
+    if (!beforePost) { await started; replace(); }
+    release({ id: 'old-order' });
+    await pending;
+    assert.equal(h.created.length, beforePost ? 0 : 1);
+    assert.equal(h.storage.get('bazardrive.order_form.v1'), 'new-owner-draft');
+    assert.notEqual(h.f.root.dataset.state, 'success');
+  }
+});
 
 // #1179 — no order from an unregistered profile, and no placeholder phone presented as the user's.
 await check('#1179: an unregistered profile is sent to onboarding at the publish tap; nothing is created', async () => {

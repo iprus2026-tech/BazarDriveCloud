@@ -4,6 +4,7 @@
 // controlled storage and transport. No browser, PostgreSQL or network. The server side
 // (PATCH /api/v1/orders/:orderId) is pinned by server/test/order-edit-flow.test.mjs.
 
+import { confirmOrderAccount } from '../tests/helpers/confirmed-order-account.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -205,7 +206,7 @@ await check('/responses (backend OFF): a rejected local offer is not listed; a m
 // ── C. the seam, backend ON ───────────────────────────────────────────────────
 await check('backend ON: PATCH /orders/:id with only the editable terms; the server copy replaces the local one', async () => {
   put({ statusUpdatedAt: 'local-only' });
-  globalThis.__BD_API_BASE__ = 'https://api.fixture.invalid';
+  await confirmOrderAccount();
   const requests = [];
   globalThis.fetch = async (url, init) => {
     requests.push({ url: String(url), method: init.method, body: JSON.parse(init.body) });
@@ -223,7 +224,7 @@ await check('backend ON: PATCH /orders/:id with only the editable terms; the ser
 
 await check('backend ON: nothing changed sends no request; a refusal or a malformed answer leaves the local copy', async () => {
   put({});
-  globalThis.__BD_API_BASE__ = 'https://api.fixture.invalid';
+  await confirmOrderAccount();
   globalThis.fetch = () => { throw new Error('an empty edit must not reach the server'); };
   assert.equal((await mockApi.updateOwnOrderTerms('order-x', {})).id, 'order-x');
   const before = storage.get(ORDERS_KEY);
@@ -278,7 +279,7 @@ await check('the form: ?orderId= opens the edit mode; the route and the new-orde
   assert.match(sourceFunction(formSource, 'handlePublish'), /^\s*if \(editing\) \{\s*handleSaveEdit\(root, draft\);/m);
   // A late answer does not navigate a screen the passenger already left (Codex P2): both
   // continuations check that this form is still the mounted one before acting.
-  assert.equal((save.match(/if \(editing !== order \|\| !document\.body\.contains\(root\)\) return;/g) || []).length, 2);
+  assert.equal((save.match(/if \(!ownsEdit\(\) \|\| editing !== order \|\| !document\.body\.contains\(root\)\) return;/g) || []).length, 2);
   assert.ok(save.lastIndexOf('!document.body.contains(root)) return;') < save.lastIndexOf('go(back);'));
 });
 

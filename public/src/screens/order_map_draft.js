@@ -7,7 +7,7 @@
 import { escapeHtml } from '../util.js';
 import { go, setPendingAction } from '../router.js';
 import { createMapShell } from '../mapbox/map_shell.js';
-import { user } from '../state.js';
+import { user, captureAccountEffect } from '../state.js';
 import {
   createRideOrder, findOwnOpenOrderForRoute, LOCAL_USER_ID,
   getOrderById, isOwnLocalOrder, updateOwnOrderTerms, ORDER_NOT_EDITABLE,
@@ -1120,11 +1120,12 @@ function handleSaveEdit(root, draft) {
     return;
   }
   publishFeedback(root, 'info', 'Сохраняем изменения…', draft, { publishing: true });
+  const ownsEdit = captureAccountEffect();
   (async () => {
     try {
       await updateOwnOrderTerms(order.id, terms);
     } catch (err) {
-      if (editing !== order || !document.body.contains(root)) return;
+      if (!ownsEdit() || editing !== order || !document.body.contains(root)) return;
       if (roleGateCode(err) === PASSENGER_ROLE_REQUIRED) {
         publishFeedback(root, 'error', ROLE_GATE_TEXT.orderEdit, draft, { publishing: false, action: 'open-profile' });
         return;
@@ -1141,7 +1142,7 @@ function handleSaveEdit(root, draft) {
     }
     // The passenger may have left during the request (Back, Close, the tab bar): a late answer
     // must not take over the screen they went to.
-    if (editing !== order || !document.body.contains(root)) return;
+    if (!ownsEdit() || editing !== order || !document.body.contains(root)) return;
     form.publishing = false;
     go(back);
   })();
@@ -1186,12 +1187,15 @@ function handlePublish(root, draft) {
     return;
   }
   publishFeedback(root, 'info', 'Публикуем заказ…', draft, { publishing: true });
-
+  const ownsAccount = captureAccountEffect();
+  const ownsForm = () => ownsAccount() && root.isConnected !== false;
   setTimeout(async () => {
+    if (!ownsForm()) return;
     let order = null;
     try {
       order = await publishOrder(draft);
     } catch (err) {
+      if (!ownsForm()) return;
       debugPublish('publishOrder:threw', err);
       // BD-AUTH-POLICY-01B-C (K3-2): a driver-mode session is refused — point at the profile switch.
       if (roleGateCode(err) === PASSENGER_ROLE_REQUIRED) {
@@ -1201,6 +1205,7 @@ function handlePublish(root, draft) {
       publishFeedback(root, 'error', 'Не удалось создать заказ. Попробуйте ещё раз.', draft, { publishing: false });
       return;
     }
+    if (!ownsForm()) return;
     if (!order || typeof order !== 'object' || !order.id) {
       debugPublish('publishOrder:invalid', order);
       publishFeedback(root, 'error', 'Не удалось создать заказ. Попробуйте ещё раз.', draft, { publishing: false });

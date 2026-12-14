@@ -6,16 +6,22 @@ import { getTelegramLaunch } from './telegram_launch.js';
 import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
-import { user } from './state.js';
+import {
+  user, projectSessionName, clearNameDraft, hideRetainedLocalData,
+  prepareLocalData, resumeLocalData, discardRetiredNameDraft, localDataAvailable,
+} from './state.js';
 import { initSwUpdate } from './sw-update.js';
 import { initFavoriteRoutes } from './favorite_routes.js';
 import { initGlobalErrorOverlay } from './app_error_overlay.js';
 import { initAppConnectionStatus } from './app_connection_status.js';
 import { getSmokeRole, resolveRole, clearSmokeRole } from './smoke_role.js';
-import { isBackendEnabled } from './api_config.js';
+import { getSessionToken, isBackendEnabled } from './api_config.js';
 import { createAuthSessionBootstrap, sessionRouteAdmission } from './auth_session_bootstrap.js';
-import { AUTH_STORAGE_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth } from './auth_token.js';
-import { setLocalLogoutObserver, resetLocalSession, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
+import {
+  AUTH_STORAGE_KEY, CONFIRMED_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth, authOwnerAfterStorageEvent,
+  DATA_OWNER_KEY,
+} from './auth_token.js';
+import { setLocalLogoutObserver, resetLocalSession, recoverLocalLogout, replaceLocalAccountData, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
 import { createAuthLogout } from './auth_logout.js';
 import { putSessionActiveRole } from './api_client.js';
 import { roleCorrectedRoute } from './role_gate.js';
@@ -91,6 +97,16 @@ register('/onboarding', (context) => {
     return bootSession.beginLogin({ ...options, switchRole: role => putSessionActiveRole(role) });
   },
   resumeLogin: () => bootSession.resumeLogin(),
+  currentUser: () => bootSession.getSnapshot().user,
+  rejectCurrentSession(credential, keepEditor) {
+    // The operation owns the credential verdict even after its form is gone.
+    // Only the still-mounted caller owns the inline OTP transition.
+    const previous = onboardingHandoffOwner;
+    onboardingHandoffOwner = keepEditor && context.isCurrent() ? context : null;
+    if (bootSession.rejectCurrentSession(credential)) return true;
+    onboardingHandoffOwner = previous;
+    return false;
+  },
   adoptRole: role => bootSession.adoptRole(role),
   roleConfirmed: role => bootSession.roleConfirmed(role),
   passengerConfirmed: () => bootSession.passengerConfirmed(),
@@ -147,6 +163,7 @@ async function syncProfileRole(context) {
   const userId = before.user.userId;
   profileSwitchOwner = context;
   let snapshot;
+  const oldName = user.get().displayName;
   try {
     snapshot = await bootSession.reconcile();
   } finally {
@@ -166,10 +183,14 @@ async function syncProfileRole(context) {
   // not hide a stale persisted role (other tabs and the next visit read user.v1).
   const override = getSmokeRole();
   const shown = override || user.get().role;
-  if (user.get().role === role && (!override || override === role)) return { ok: true, changed: false };
+  const nameChanged = oldName !== user.get().displayName;
+  if (user.get().role === role && (!override || override === role)) {
+    if (nameChanged) go((location.hash || '#/profile').slice(1));
+    return { ok: true, changed: nameChanged };
+  }
   clearSmokeRole();
   user.set({ role });
-  if (shown !== role) go('/profile');
+  if (shown !== role || nameChanged) go('/profile');
   return { ok: true, changed: true };
 }
 
@@ -270,14 +291,23 @@ document.getElementById('fab').addEventListener('click', () => {
 // A fresh tab (a phone relaunch) first takes back a server-confirmed session as a candidate, so
 // its profile projection is kept; the session read below still has to confirm it, and a refusal
 // resets the projection through onRejectedSession. Without such a record nothing changes.
+hideRetainedLocalData();
 if (isBackendEnabled() && isAuthTabRejected()) adoptConfirmedAuth();
 if (isBackendEnabled() && isAuthTabRejected()
     && user.get().role !== 'guest') user.resetCacheOnly();
 const bootSession = createAuthSessionBootstrap({
   // #1177 — lets a reload-reconstructed onboarding owner be confirmed again through the server.
   switchActiveRole: role => putSessionActiveRole(role),
+  suspendRetainedData: hideRetainedLocalData,
+  prepareConfirmedData: (id, { login }) => prepareLocalData(id, { login, replace(accountSwitch) {
+    replaceLocalAccountData();
+    if (accountSwitch) consumePendingAction();
+  } }),
+  activateConfirmedData: resumeLocalData,
+  dataAvailable: localDataAvailable,
+  recoverLogout: recoverLocalLogout,
   onRejectedSession: () => {
-    if (user.get().role !== 'guest') user.resetCacheOnly();
+    if (!hideRetainedLocalData() && user.get().role !== 'guest') user.resetCacheOnly();
   },
 });
 const authLogout = createAuthLogout({
@@ -306,11 +336,30 @@ const onboardingDetach = createAuthLogout({
 setLocalLogoutObserver(() => !isBackendEnabled()
   || bootSession.adoptAnonymousAfterExternalLogout());
 window.addEventListener('storage', (event) => {
-  if (event.key !== AUTH_STORAGE_KEY) return;
+  if (![AUTH_STORAGE_KEY, CONFIRMED_KEY, DATA_OWNER_KEY, null].includes(event.key)) return;
+  if (event.storageArea && event.storageArea !== localStorage) return;
+  discardRetiredNameDraft();
+  if (event.key === DATA_OWNER_KEY) {
+    if (!localDataAvailable() && !getSessionToken()) {
+      onboardingHandoffOwner = null;
+      void bootSession.reconcile();
+    }
+    return;
+  }
+  const nextOwner = authOwnerAfterStorageEvent(event);
+  if (nextOwner !== undefined) clearNameDraft({ exceptUserId: nextOwner });
+  if (event.key === CONFIRMED_KEY || (event.key === null && nextOwner !== null)) return;
   // Legacy tabs keep their actor pin; rejected-tab logins also pin the opaque
   // write version. Even same-actor replacement must not adopt another write.
   if ((!getAuthToken() || !getAuthUserId())
-      && !(isAuthTabRejected() && user.get().role === 'guest')) user.resetCacheOnly();
+      && !(isAuthTabRejected() && user.get().role === 'guest') && !hideRetainedLocalData()) user.resetCacheOnly();
+  // A verified wizard may keep its own draft mounted during reconciliation,
+  // but must not keep showing it after another tab removes/replaces the actor.
+  const before = bootSession.getSnapshot();
+  if ((before.state === 'AUTHENTICATED' && before.user.userId !== getAuthUserId())
+      || (bootSession.hasUncommittedLogin() && !getAuthUserId())) {
+    onboardingHandoffOwner = null;
+  }
   void bootSession.reconcile();
 });
 setScreenChromeMount(mountDriverRideReturn);
@@ -357,7 +406,11 @@ function showBootSession(snapshot) {
   message.className = unknown ? 'ob-retry-state__title' : 'ob-loading-message';
   message.setAttribute('role', 'status');
   message.setAttribute('aria-live', 'polite');
-  message.textContent = recovered ? 'Вход подтверждён. Можно продолжить.'
+  message.textContent = snapshot.error?.code === 'LOCAL_DATA_BACKEND_REQUIRED'
+    ? 'Данные аккаунта сохранены. Для доступа подключите его сервер и повторите проверку.'
+    : snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN'
+    ? 'Прежний сервер профиля неизвестен. Локальные данные сохранены и скрыты. Можно выйти и очистить их на этом устройстве.'
+    : recovered ? 'Вход подтверждён. Можно продолжить.'
     : unknown ? (snapshot.error?.code === 'AUTH_STORAGE_FAILED'
       && [authLogout, onboardingDetach].some(c => c.getSnapshot().phase === 'local-error')
       ? 'Не удалось завершить выход на устройстве' : 'Не удалось проверить вход') : 'Проверяем вход…';
@@ -376,6 +429,22 @@ function showBootSession(snapshot) {
       else void bootSession.reconcile();
     });
     content.appendChild(retry);
+    if (snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN') {
+      const logout = document.createElement('button');
+      logout.id = 'auth-discard-legacy';
+      logout.className = 'bd-btn';
+      logout.textContent = 'Выйти и удалить локальные данные';
+      logout.addEventListener('click', async () => {
+        if (!window.confirm('Удалить сохранённые на этом устройстве профиль и черновики?')) return;
+        logout.disabled = true;
+        const result = await authLogout.logout();
+        if (!result.ok && view.isConnected) {
+          message.textContent = 'Выход не подтверждён. Локальные данные остаются закрыты.';
+          logout.disabled = false;
+        }
+      });
+      content.appendChild(logout);
+    }
   }
   if (recovered) {
     const proceed = document.createElement('button');
@@ -450,11 +519,18 @@ function onBootHashChange() {
 // Until routing starts, a direct hash navigation can still reach dev/docs.
 window.addEventListener('hashchange', onBootHashChange);
 bootSession.subscribe((snapshot) => {
+  if (snapshot.state === 'AUTHENTICATED') projectSessionName(snapshot.user, snapshot.user.profileName);
+  if (snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN') {
+    onboardingHandoffOwner = null; // offer an explicit choice, not another OTP or an implicit Back/reset
+    showBootSession(snapshot);
+    return;
+  }
   // Keep the current OTP/profile draft mounted while its owner awaits handoff.
   // A later route generation cannot suppress the normal boot/admission UI.
   if (onboardingHandoffOwner?.isCurrent()) return;
-  // The profile's server role switch settles its own outcome (switchProfileRole).
-  if (profileSwitchOwner?.isCurrent()) return;
+  // The profile can settle a role switch while it owns a credential, but may
+  // not keep protected DOM mounted across a terminal session rejection.
+  if (profileSwitchOwner?.isCurrent() && getSessionToken()) return;
   if (isCurrentDevDocsRoute()) {
     // Reconciliation continues, without replacing or remounting dev/docs.
     startRouterOnce();

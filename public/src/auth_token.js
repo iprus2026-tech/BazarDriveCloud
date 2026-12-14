@@ -10,13 +10,55 @@
 // behaviourally asserts that). Bare `localStorage` access with the literal key keeps the gate able to
 // resolve it.
 export const AUTH_STORAGE_KEY = 'bazardrive.auth.v1';
+export const DATA_OWNER_KEY = 'bazardrive.local_data_owner.v1';
+function publicBackendAddress(base) {
+  try {
+    const url = new URL(base, 'https://relative.invalid');
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+  } catch { return false; }
+}
+// A historical root-relative path is tied to this storage origin. A plain
+// relative path has no saved document directory; don't guess where it pointed.
+export function storedBackendAddress(base) {
+  if (typeof base !== 'string' || !base || !publicBackendAddress(base)) return '';
+  try {
+    const root = base.startsWith('/') ? globalThis.location?.origin : undefined;
+    return new URL(base, root).href.replace(/\/+$/, '');
+  } catch { return ''; }
+}
+
+// Rotate a non-secret cache generation, never serialize a credential object.
+export function writeDataOwner({ base, userId, legacyDraft = false, unverified = false,
+  cleanupPending = false, cleanupVersion = null }) {
+  if (!publicBackendAddress(base)) throw new Error('Unsupported data owner address');
+  const owner = { base, userId, generation: crypto.randomUUID(), legacyDraft };
+  if (unverified) owner.unverified = true;
+  if (cleanupPending) Object.assign(owner, { cleanupPending: true, cleanupVersion });
+  const raw = JSON.stringify(owner);
+  localStorage.setItem(DATA_OWNER_KEY, raw);
+  if (localStorage.getItem(DATA_OWNER_KEY) !== raw) throw new Error('Local data boundary not persisted');
+  if (!cleanupPending) logoutRepair = null;
+  return owner;
+}
+
+export function localDataOwner() {
+  const raw = localStorage.getItem(DATA_OWNER_KEY);
+  if (raw === null) return null;
+  const owner = JSON.parse(raw);
+  if (!owner || !OWNER_VERSION.test(owner.generation) || typeof owner.base !== 'string'
+      || !(owner.userId === null || typeof owner.userId === 'string' && owner.userId.length > 0)) {
+    throw new Error('Unreadable local data boundary');
+  }
+  return { ...owner, base: storedBackendAddress(owner.base) };
+}
+
 const STORAGE_KEY = 'bazardrive.auth.v1';
 export const AUTH_CLEAR_FOREIGN = 'foreign';
 const REJECTED_PROJECTION_KEY = 'bazardrive.auth.rejected_projection.v1';
 // The ownerVersion of the last record the server confirmed (new-tab continuity, see
 // adoptConfirmedAuth). Only a pointer: no credential, no identity. A separate key on purpose — a
 // write to STORAGE_KEY is broadcast to every tab, and confirming must not add a second one.
-const CONFIRMED_KEY = 'bazardrive.auth.confirmed.v1';
+export const CONFIRMED_KEY = 'bazardrive.auth.confirmed.v1';
 const OWNER_VERSION = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function readMarker() {
@@ -64,6 +106,28 @@ function loadRaw() {
   try { return raw ? (JSON.parse(raw) || {}) : {}; } catch { return {}; }
 }
 
+// Only for discarding tab-local data, never for adopting a credential.
+// Pinned getters may return null for a SAME-account rotation. Compare the
+// event with current storage so a queued logout cannot erase a newer draft.
+export function authOwnerAfterStorageEvent(event) {
+  try {
+    if (event.storageArea && event.storageArea !== localStorage) return undefined;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const confirmation = event.key === CONFIRMED_KEY;
+    if (!confirmation && raw !== event.newValue) return undefined;
+    if (raw === null) return confirmation ? undefined : null;
+    const record = JSON.parse(raw);
+    if (typeof record?.userId !== 'string' || !record.userId.trim()
+        || typeof record.token !== 'string' || !record.token.trim()) return undefined;
+    // Legacy writes have no confirmation pointer. For versioned credentials,
+    // a candidate write alone (its verification may still fail) is not proof.
+    if (!Object.hasOwn(record, 'ownerVersion')) return confirmation ? undefined : record.userId;
+    if ((!confirmation || record.ownerVersion === event.newValue) && OWNER_VERSION.test(record.ownerVersion)
+        && confirmedVersion() === record.ownerVersion) return record.userId;
+  } catch { /* An unreadable record is not a confirmed account change. */ }
+  return undefined;
+}
+
 function recordOwned(record) {
   if (!Object.hasOwn(record, 'ownerVersion')) return marker === null;
   return typeof record.ownerVersion === 'string' && OWNER_VERSION.test(record.ownerVersion)
@@ -88,8 +152,18 @@ function loadForTab() {
 // The bearer token, or null when no session (the OFF / logged-out default).
 // If another tab replaced the shared record, return null rather than sending
 // the replacement actor's credential from stale UI.
-export function getAuthToken() {
-  const t = loadForTab().token;
+export function getAuthToken(base) {
+  const record = loadForTab();
+  // The slot and the UI identify data, not the issuer of a bearer. Legacy
+  // credentials without an endpoint must never enter the transport.
+  if (base !== undefined && (!base || storedBackendAddress(record.base) !== base)) return null;
+  if (record.token) {
+    try {
+      const owner = localDataOwner();
+      if (owner?.cleanupPending && owner.cleanupVersion === (record.ownerVersion || null)) return null;
+    } catch { return null; }
+  }
+  const t = record.token;
   return typeof t === 'string' && t ? t : null;
 }
 
@@ -167,6 +241,18 @@ function confirmedVersion() {
   try { return localStorage.getItem(CONFIRMED_KEY); } catch { return null; }
 }
 
+// Historical attribution only. Never return the old bearer or attach it
+// to an inferred address, even when the new server reports the same ID.
+export function previousAccountSubject() {
+  const raw = loadRaw();
+  if (typeof raw.userId !== 'string' || !raw.userId || !raw.token) return null;
+  const confirmed = OWNER_VERSION.test(raw.ownerVersion || '') && raw.ownerVersion === confirmedVersion();
+  // An unbound, unconfirmed record can signal that data must be hidden,
+  // never that its draft or a fresh matching ID proves its former endpoint.
+  if (!confirmed && raw.base) return null;
+  return { userId: raw.userId, base: confirmed ? storedBackendAddress(raw.base) : '', confirmed };
+}
+
 // A fresh tab (no marker at all in this tab's sessionStorage) may take a server-confirmed record
 // as a CANDIDATE again. Nothing is trusted yet: the bootstrap still asks /auth/session, which must
 // return the same user with a verified phone before commitAuthCandidate() binds it, and a revoked
@@ -218,7 +304,8 @@ export function getAuthPhone() {
   return typeof phone === 'string' && phone ? phone : null;
 }
 
-export function setAuth({ token, userId, phone } = {}) {
+export function setAuth({ token, userId, phone, base } = {}) {
+  if (base && !publicBackendAddress(base)) return false;
   const previousMarker = markerMatches() ? marker : { state: 'rejected' };
   blocked = true;
   let succeeded = false;
@@ -229,12 +316,13 @@ export function setAuth({ token, userId, phone } = {}) {
       token: token || null,
       userId: userId || null,
       phone: phone || null,
+      ...(base && { base }),
       ownerVersion,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     pendingWrite = next;
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-    if (!token || !userId || saved?.token !== token || saved?.userId !== userId
+    if (!token || !userId || saved?.token !== token || saved?.userId !== userId || saved?.base !== next.base
         || saved?.phone !== (phone || null) || saved?.ownerVersion !== ownerVersion) return false;
     blocked = false;
     tabUserId = userId;
@@ -274,7 +362,37 @@ function ownsBlockedLogoutCleanup(expected) {
     && markerMatches();
 }
 
+// Exact object captured by the local logout coordinator, not a bearer grant.
+let logoutRepair = null;
+function beginOwnedLogout(expected, record) {
+  const prior = localDataOwner();
+  const version = record.ownerVersion || null;
+  const slot = prior?.cleanupPending && prior.cleanupVersion === version ? prior : writeDataOwner({
+    base: prior?.base || record.base || '', userId: prior?.userId || record.userId || null,
+    cleanupPending: true, cleanupVersion: version,
+  });
+  logoutRepair = { expected, generation: slot.generation };
+}
+
+// Reload after a partial logout. A replacement credential is never removed.
+export function removePendingLogoutCredential(slot) {
+  if (!slot.cleanupPending || localDataOwner()?.generation !== slot.generation) return false;
+  const raw = loadRaw();
+  if (localStorage.getItem(STORAGE_KEY) === null) return true;
+  if (!slot.cleanupVersion || raw.ownerVersion !== slot.cleanupVersion || raw.userId !== slot.userId) return AUTH_CLEAR_FOREIGN;
+  if (!markerMatches() || !recordOwned(raw)) return false;
+  localStorage.removeItem(STORAGE_KEY);
+  return localStorage.getItem(STORAGE_KEY) === null;
+}
+
 export function isLogoutAuthCurrent(expected) {
+  if (logoutRepair?.expected === expected) {
+    try {
+      const slot = localDataOwner();
+      if (!slot?.cleanupPending || slot.generation !== logoutRepair.generation || !markerMatches()) return false;
+      if (localStorage.getItem(STORAGE_KEY) === null) return true;
+    } catch { return ownsBlockedLogoutCleanup(expected); }
+  }
   if (!expected.token) {
     try {
       const raw = loadRaw();
@@ -295,9 +413,13 @@ export function isLogoutAuthCurrent(expected) {
   } catch { return ownedCleanup; }
 }
 
-export function clearAuth({ expected } = {}) {
+export function clearAuth({ expected, verifyLogout = false } = {}) {
   const retryingOwnedCleanup = expected && ownsBlockedLogoutCleanup(expected);
   if (expected && !isLogoutAuthCurrent(expected)) return false;
+  if (expected && logoutRepair?.expected === expected) {
+    try { if (localStorage.getItem(STORAGE_KEY) === null) return true; }
+    catch { return false; }
+  }
   blocked = true;
   if (marker?.state === 'rejected') return AUTH_CLEAR_FOREIGN;
   if (marker && !markerMatches()) return detachRejectedAuth() ? AUTH_CLEAR_FOREIGN : false;
@@ -347,6 +469,7 @@ export function clearAuth({ expected } = {}) {
         blocked = false;
         return AUTH_CLEAR_FOREIGN;
       }
+      if (verifyLogout) beginOwnedLogout(expected, raw);
       blocked = false;
       return true;
     }
@@ -356,6 +479,7 @@ export function clearAuth({ expected } = {}) {
         blocked = false;
         return AUTH_CLEAR_FOREIGN;
       }
+      if (verifyLogout) beginOwnedLogout(expected, raw);
       blocked = false;
       return true;
     }
@@ -366,6 +490,7 @@ export function clearAuth({ expected } = {}) {
       return AUTH_CLEAR_FOREIGN;
     }
 
+    if (verifyLogout) beginOwnedLogout(expected, raw);
     localStorage.removeItem(STORAGE_KEY);
     blocked = localStorage.getItem(STORAGE_KEY) !== null;
     if (blocked) return false;

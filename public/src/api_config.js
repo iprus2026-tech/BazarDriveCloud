@@ -41,7 +41,13 @@ function readOverride() {
 
 // The API origin (scheme + host[:port]), trailing slash trimmed. '' means the backend is OFF.
 export function getApiBase() {
-  return readOverride().replace(/\/+$/, '');
+  const configured = readOverride();
+  if (!configured) return '';
+  try {
+    // Include the resolved path: the same relative setting on a different
+    // page must not silently become a different bearer destination.
+    return new URL(configured, globalThis.document?.baseURI || globalThis.location?.href).href.replace(/\/+$/, '');
+  } catch { return configured.replace(/\/+$/, ''); }
 }
 
 // True only when a non-empty API base is configured.
@@ -55,6 +61,6 @@ export const API_VERSION_PREFIX = '/api/v1';
 
 // Session token from auth_token.js (R17 / CUT-2). null when logged out / OFF, so apiFetch attaches
 // no Authorization header until a session is minted. (No direct Web-Storage access here.)
-export function getSessionToken() {
-  return getAuthToken();
+export function getSessionToken(base = getApiBase()) {
+  return getAuthToken(base);
 }

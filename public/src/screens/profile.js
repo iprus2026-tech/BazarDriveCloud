@@ -21,7 +21,8 @@ import {
   listMyPublicationsSync, listDriverReceipts, listDriverReceiptsResolved, countCompletedPassengerTrips, listHistoryFromBackend,
   countDriverHistoryTrips,
 } from '../mock_api.js';
-import { isBackendEnabled, getSessionToken } from '../api_config.js';
+import { getApiBase, isBackendEnabled } from '../api_config.js';
+import { getAuthToken } from '../auth_token.js';
 import { reportAppShellError, dismissAppShellError } from '../app_error_triggers.js';
 import { isDriverMode } from '../ride_actions.js';
 import { shortRideNumber } from '../passenger_order_utils.js';
@@ -410,7 +411,7 @@ function renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRo
               <div class="pfp-avatar" aria-hidden="true">${escapeHtml(initials(u))}</div>
               <div class="pfp-identity-info"><p class="pfp-eyebrow">ЛИЧНЫЙ ПРОФИЛЬ</p>
                 <p class="pfp-identity-name"><span class="pfp-identity-name__text">${escapeHtml(model.identity.name)}</span></p>
-                <p class="pfp-identity-handle">Пассажир · профиль на этом устройстве</p>
+                <p class="pfp-identity-handle">Пассажир</p>
                 <span class="pfp-meta-badge">Рейтинг пока недоступен</span>
               </div>
             </div>
@@ -423,6 +424,7 @@ function renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRo
           ${historySectionHtml(model.history)}
           <p class="pfp-section-title">Личное</p>
           <div class="bd-card pfp-menu-card">
+            ${passengerMenuRow('pfp-edit-name', SVG_PENCIL, 'Изменить имя', 'Имя и фамилия в профиле')}
             ${passengerMenuRow('pfp-menu-history', SVG_CLOCK_SM, 'История поездок', 'Календарь и детали поездок')}
             ${passengerMenuRow('pfp-account-settings', SVG_GEAR, 'Настройки', 'Параметры приложения')}
             ${passengerMenuRow('pfp-menu-drafts', SVG_PENCIL, 'Мои черновики', hasDrafts ? 'Продолжить заполнение' : 'Черновиков пока нет', !hasDrafts)}
@@ -456,6 +458,7 @@ function renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRo
   root.querySelector('#pfp-notif-btn')?.addEventListener('click', () => go('/inbox'));
   root.querySelector('#pfp-settings-btn')?.addEventListener('click', () => go('/settings'));
   root.querySelector('#pfp-account-settings')?.addEventListener('click', () => go('/settings'));
+  root.querySelector('#pfp-edit-name')?.addEventListener('click', () => go('/onboarding?step=name'));
   root.querySelector('#pfp-menu-history')?.addEventListener('click', () => {
     root.querySelector('#profile-history-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
@@ -729,7 +732,10 @@ function driverHeroHtml(u) {
         <span class="pf2-hero__rating-note">Рейтинг пока недоступен</span>
       </div>
       <p class="pf2-hero__car" id="pf2-hero-car">${car}</p>
-      <button type="button" class="pf2-edit-btn" id="pf2-edit">${SVG_PENCIL} Изменить</button>
+      <div class="pf2-hero__actions">
+        <button type="button" class="pf2-edit-btn" id="pf2-edit-name">${SVG_PENCIL} Изменить имя</button>
+        <button type="button" class="pf2-edit-btn" id="pf2-edit">Изменить профиль</button>
+      </div>
     </div>`;
 }
 
@@ -3587,6 +3593,7 @@ function renderDriver(root, u, logout, ownsScreen, switchRole) {
   });
 
   root.querySelector('#pf2-edit').addEventListener('click', () => go('/onboarding'));
+  root.querySelector('#pf2-edit-name')?.addEventListener('click', () => go('/onboarding?step=name'));
 
   // "Скоро здесь" stub for quick-action rows without a dedicated screen yet.
   function stubActionRow(btn, text) {
@@ -3906,12 +3913,15 @@ export default function profile(renderContext, { logout = performLocalLogout, sw
     // Router generation + account identity fence late completions, including
     // reads that settle before the router attaches this root.
     const accountSnapshot = JSON.stringify(u);
-    const authSnapshot = getSessionToken();
+    // Local stale-UI fence, not bearer selection for transport. A credential
+    // change invalidates the old projection even in offline/demo mode.
+    const authSnapshot = getAuthToken();
+    const backendAddress = getApiBase();
     const smokeRole = getSmokeRole();
     const isCurrent = () => (renderContext ? renderContext.isCurrent() : document.body.contains(root))
       && JSON.stringify(user.get()) === accountSnapshot
-      && getSmokeRole() === smokeRole && getSessionToken() === authSnapshot
-      && isBackendEnabled() === model.backend;
+      && getSmokeRole() === smokeRole && getAuthToken() === authSnapshot
+      && getApiBase() === backendAddress;
     renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRole);
     if (model.backend) {
       loadPassengerHistory(model).then(history => {

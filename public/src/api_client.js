@@ -14,7 +14,7 @@
 //
 // NO Web-Storage access — the token comes from api_config.getSessionToken() (null until R17).
 
-import { getApiBase, isBackendEnabled, getSessionToken, API_VERSION_PREFIX } from './api_config.js';
+import { getApiBase, getSessionToken, API_VERSION_PREFIX } from './api_config.js';
 
 // A failed API call. `status` is the HTTP status (0 = never sent: disabled / network /
 // abort), `code` mirrors the server's machine code, `retryable` whether a retry may help.
@@ -36,7 +36,8 @@ export class ApiError extends Error {
 async function apiFetchCore(path, {
   method = 'GET', body, headers, signal, expectedStatus, sessionToken,
 } = {}) {
-  if (!isBackendEnabled()) {
+  const base = getApiBase();
+  if (!base) {
     throw new ApiError({
       status: 0,
       code: 'BACKEND_DISABLED',
@@ -48,8 +49,8 @@ async function apiFetchCore(path, {
   // Normalize so a caller passing 'auth/session' (no leading slash) can't yield
   // '/api/v1auth/session'.
   const rel = path.startsWith('/') ? path : '/' + path;
-  const url = getApiBase() + API_VERSION_PREFIX + rel;
-  const token = sessionToken === undefined ? getSessionToken() : sessionToken;
+  const url = base + API_VERSION_PREFIX + rel;
+  const token = sessionToken === undefined ? getSessionToken(base) : sessionToken;
   const finalHeaders = {
     Accept: 'application/json',
     ...(body !== undefined ? { 'Content-Type': 'application/json' } : null),
@@ -63,6 +64,8 @@ async function apiFetchCore(path, {
       method,
       headers: finalHeaders,
       credentials: 'include',
+      cache: 'no-store',
+      redirect: 'error', // neither send a bearer nor accept an OTP credential across a backend redirect
       signal,
       ...(body !== undefined ? { body: JSON.stringify(body) } : null),
     });
@@ -76,8 +79,9 @@ async function apiFetchCore(path, {
     throw new ApiError({ status: 0, code: 'NETWORK', retryable: true, message: err && err.message });
   }
 
-  const payload = await readBody(res);
   if (!res.ok) {
+    // The status (especially a definitive 401) survives loss of the error body.
+    const payload = await readBody(res).catch(() => null);
     throw new ApiError({
       status: res.status,
       code: (payload && payload.code) || `HTTP_${res.status}`,
@@ -90,7 +94,7 @@ async function apiFetchCore(path, {
   if (expectedStatus !== undefined && res.status !== expectedStatus) {
     throw new ApiError({ status: res.status, code: 'SESSION_PROTOCOL', retryable: true });
   }
-  return payload;
+  return readBody(res);
 }
 
 // Public product requests never accept a caller-supplied bearer override.
@@ -113,6 +117,29 @@ async function readBody(res) {
 // small helper per resource, all funnelled through apiFetch.
 export function getSession({ signal } = {}) {
   return apiFetch('/auth/session', { signal });
+}
+
+// Copy only display data. Neither a session read nor a name acknowledgement may
+// smuggle account/authority fields into the user store.
+export function readProfileName(value) {
+  if (!value || !['firstName', 'lastName', 'displayName'].every(key =>
+    value[key] === null || typeof value[key] === 'string')) return null;
+  return Object.freeze({ firstName: value.firstName, lastName: value.lastName, displayName: value.displayName });
+}
+
+export async function putProfileName({ firstName, lastName }, owner) {
+  const payload = await apiFetch('/auth/session/profile-name', {
+    method: 'PUT', body: { firstName, lastName }, expectedStatus: 200, signal: AbortSignal.timeout(10000),
+  });
+  const name = readProfileName(payload?.profileName);
+  const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+  if (payload?.userId !== owner.userId || payload?.sessionId !== owner.sessionId
+      || !name?.firstName || name.firstName !== normalized(firstName)
+      || name.lastName !== (normalized(lastName) || null)
+      || name.displayName !== [name.firstName, name.lastName].filter(Boolean).join(' ')) {
+    throw new ApiError({ code: 'PROFILE_PROTOCOL', retryable: true });
+  }
+  return name;
 }
 
 function validateLogoutSuccess(payload) {

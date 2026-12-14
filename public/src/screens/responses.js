@@ -9,6 +9,7 @@ import { buildRepeatRouteDraft, writeRepeatRouteDraft } from '../repeat_route.js
 import { roleGateCode, ROLE_GATE_TEXT, PROFILE_CTA_LABEL, PASSENGER_ROLE_REQUIRED, DRIVER_NOT_ELIGIBLE } from '../role_gate.js';
 import { isBackendEnabled } from '../api_config.js';
 import { findActiveRide, saveActiveRide, RIDE_STATUS } from '../ride_state.js';
+import { captureAccountEffect } from '../state.js';
 import { acceptDriverResponse } from '../ride_actions.js';
 import { loadAllResponses } from '../response_store.js';
 import { resolveResponseById } from '../response_store.js';
@@ -2079,6 +2080,7 @@ export default function responses() {
 
   async function cancelOrder() {
     if (orderCancelPending || !request.orderId || !orderCancelable()) return;
+    const ownsOrder = captureAccountEffect();
     orderCancelPending = true;
     renderOrderCancel('pending');
     try {
@@ -2090,7 +2092,7 @@ export default function responses() {
       }
     } catch (err) {
       orderCancelPending = false;
-      if (!document.body.contains(root)) return;
+      if (!ownsOrder() || !document.body.contains(root)) return;
       const status = Number(err && err.status);
       if (roleGateCode(err) === PASSENGER_ROLE_REQUIRED) {
         renderOrderCancel('error', { message: ROLE_GATE_TEXT.orderCancel, profile: true });
@@ -2110,7 +2112,7 @@ export default function responses() {
       return;
     }
     orderCancelPending = false;
-    if (!document.body.contains(root)) return;
+    if (!ownsOrder() || !document.body.contains(root)) return;
     // A late offers read must not repaint the withdrawn order.
     offersReadRunId += 1;
     canonicalOrder = resolveCanonicalOrder();

@@ -76,7 +76,7 @@ delivery, operations or activation gap still prevents pilot use.
 
 Current contract notes:
 
-- `GET /api/v1/auth/session` resolves identity from `auth_session` only; it does not read or join `users`.
+- `GET /api/v1/auth/session` resolves identity from a live bearer session and reads current grants and the owner's name from its account row.
 - OTP verification reads the latest live OTP and commits the attempt increment before the success transaction. On a correct code, one transaction consumes the OTP, upserts/verifies the user and inserts the session; the separately committed attempt count persists on failed verification.
 - Order and offer creation require a live authenticated session. They expose `phoneVerified` but do not enforce it yet.
 - Product-route errors use `{ error, code, retryable }`. `GET /api/v1/readyz` is an operational exception: failure is HTTP 503 `{ status: 'degraded', db }` without a machine code.
@@ -85,6 +85,112 @@ Current contract notes:
 The detailed current-state matrix, PWA seams, error-code policy and delivery dependencies
 are governed by
 `docs-site/docs/processes/backend-spine-inspector.md`.
+
+## Own profile name (#1262)
+
+### Client ownership at upgrade and logout (R3)
+
+The Backend remains the authority for identity, profile and orders. A bearer
+may travel only to the Backend address (including its path) recorded when it
+was minted. A pre-binding bearer is **not** tried against the current
+configuration, even when a local user ID matches. Use fresh sign-in instead.
+The client does not follow API redirects or reuse HTTP-cached session reads.
+
+| Transition | Local effects |
+|---|---|
+| UNBOUND/UNVERIFIED → HIDDEN_PENDING_REAUTH | Quarantine a completed pre-R2 account before a wizard write or replacement credential. The last confirmed credential's subject and its matching prior tab draft can attribute the *data* to an endpoint; neither authorizes a request. A 401 or missing endpoint binding does not erase the slot. |
+| SAME_OWNER_RESTORE → VERIFIED_OWNER | Fresh authenticated session GET must match the candidate and the retained endpoint and subject. Only then expose the profile, favorites, garage/documents and drafts; project the server name. Missing historical endpoint evidence is not a match: keep ambiguous data hidden rather than silently disclosing or destroying it. |
+| OTHER_OWNER_ISOLATE | Only after fresh confirmation, verify removal of the preceding owner's data before relabelling the slot. Credential rotation alone is not a logout. |
+| Pending order/publication | Capture Backend, credential, owner and slot generation at dispatch. A superseded response cannot write an order mirror, clear a successor draft, or report success for its screen. This does not undo a write already accepted by the server. |
+| CLEANUP_PENDING → VERIFIED_CLEARED | After confirmed logout, fence the slot, remove the owned credential, verify local stores, tab name draft and reset profile before retiring the generation. A partial failure stays hidden, including in backend-OFF mode; retry local cleanup without reviving or re-revoking a session. |
+| Worker activation | Only public app assets belong in Cache Storage. Session/profile and all API paths, including same-origin prefixed paths, bypass worker cache. Activation does not clear Web Storage. |
+
+### Client data ownership and reauthentication (R2)
+
+The R3 rules above supersede the original upgrade and explicit-logout cases below.
+
+R1 detached a rejected credential correctly, but used the resulting missing
+credential ID as evidence that the disk belonged to a different person. It
+reset the account before the confirming GET, ignored a 401 after editor disposal,
+and compared delayed logout events only with the latest credential.
+
+The backend identity is the configured API base (including its path, without
+trailing slashes). A **confirmed owner** is that base plus the user ID from a
+fresh, matching bearer session read. The server owns names, identity, roles
+and verification. The local profile, car/documents, favourites, order and
+publication drafts and other user-scoped stores occupy one origin-wide cache
+slot. Its durable owner stamp contains the non-secret API address, user ID, a
+random data generation and a legacy-draft compatibility flag. No credentials,
+query strings or fragments in the address. This is a label for preserving or
+erasing data, **never admission**.
+
+| Transition | Authority, local contents and name draft |
+|---|---|
+| Current write gets 401, including after navigation | Check the captured backend, bearer, user, session and credential write version. Reject the matching tab session, cancel stale confirmations, hide the profile and block protected routes. Retain the stamped disk contents and that owner's tab draft. Only a still-mounted editor drives its own OTP UI; a different credential/backend is untouched. |
+| OTP pending, denied, failed session GET or reload during recovery | No protected projection; no owner change or disk reset on the strength of a local ID or OTP candidate. Temporary login UI must not overwrite the retained profile. |
+| Fresh GET confirms same backend and owner, same data generation | Restore the existing local profile and stores; project the current server name. A completed profile returns to its editor/profile, not full registration. An incomplete wizard still needs its normal completion. Retrying a name write requires explicit consent. Credential rotation alone is not logout. |
+| Fresh GET confirms another owner/backend | Before product admission or a confirmed-credential broadcast, clear the former owner's user-scoped stores and tab draft, start a new generation and project only the new account. Unowned legacy/demo data retains the existing clean-first-login boundary. |
+| Confirmed explicit owned logout/full reset | End the data generation, clear account stores and the local tab draft. A stale/foreign tab may detach itself, not erase the replacement account. Device/global preferences are not account data. |
+| Other tab handles a late or duplicate boundary event | Compare the tab draft's base, owner and generation with **current durable data ownership**, also on draft read. Remove the physical stale sessionStorage key; never remove a matching post-login draft just because an old event arrived. No OTP, phone, bearer or session secret in the owner/generation record. |
+| Worker activation | Only versioned Cache Storage is replaced. Web Storage belongs to the account lifecycle, not the worker. On upgrade, establish a legacy profile's binding only after checking its session; do not infer server name from a cache. |
+
+These are application/UI isolation boundaries, not encryption against scripts
+already executing with same-origin storage access. No server API or schema change.
+Closing a tab discards its sessionStorage draft; reload alone does not. A
+confirmed, pre-R2 profile can attach its matching legacy draft on first upgrade.
+After a boundary, a draft without the current generation cannot be restored.
+Backend OFF remains a local demo for an unbound slot; it cannot open a retained
+server account as a demo profile when its backend is unavailable.
+
+Rollback is client-only and requires a separately approved release: keep local
+data and its ownership fence, use a forward SW cache version, and recheck
+session recovery before reopening the flow. R1 alone lacks the generation and
+same-owner recovery guarantees. Do not repair a rollback by wiping Web Storage
+or changing the database.
+
+### Wire contract
+
+Passenger and Driver share one name per account, not per role, device, phone input or
+session. The existing `users.first_name`, `last_name` and `display_name` columns are
+nullable text. No insert, migration or backfill is needed. OTP proves identity; it
+does not accept profile fields. Telegram's existing fill-if-empty rule is unchanged.
+
+- Read: `GET /api/v1/auth/session` adds `user.profileName: {firstName, lastName, displayName}`
+  for the bearer owner only. A component can be null. Existing first/last names are
+  displayed together; a legacy display-only name is preserved. An entirely unnamed
+  account gets a neutral UI label, never its phone. A display-only name is shown as
+  such in the editor, not split or copied into the input fields. Leaving the pair
+  unchanged closes/continues without validation or a PUT. Anonymous reads still return `{user:null}`.
+- Write: `PUT /api/v1/auth/session/profile-name`, JSON object containing **exactly**
+  `firstName` and `lastName` strings, no query parameters. Reject control characters
+  and unpaired surrogates, normalize to NFC, trim and collapse whitespace. Limits
+  after normalization: first name 1–64 Unicode code points; surname 0–64 (empty
+  stores NULL). The server derives display name; it never accepts an owner, display
+  label, role, grant, phone or verification flag from the client.
+- The transaction locks the account then rechecks its live session. Both must have a
+  verified phone. The last serialized explicit save wins as a whole; repeating the
+  normalized pair is a no-op. Success: 200 `{userId, sessionId, profileName}`.
+  Invalid request: 400 (body over 4 KiB: 413); absent/expired/revoked session: 401; unverified: 403;
+  DB failure: retryable 503. Session and name responses are not HTTP-cacheable.
+- Backend ON: a session read supplies the confirmed name. Typing prepares a draft;
+  a DOM-only change (e.g. autofill) discovered on Continue is a **proposal**, not
+  consent to upload it. Show the proposed pair and offer Save or Keep unchanged.
+  Confirm only a matching 200 acknowledgement for the same account, backend and
+  session. A lost response or invalid acknowledgement leaves the outcome unknown;
+  no automatic retry. A manual retry is a new last-write-wins request.
+- A 401 for the current attempt invalidates this tab's session confirmation and
+  onboarding handoff. Neither Skip, Back nor Finish can complete an authenticated
+  wizard on the old snapshot. Require a fresh login; keep the draft for the same
+  backend/account. A 403 denies the edit, not the session. A 404 indicates an
+  incompatible endpoint; 400 requires correcting the fields, 413 a smaller raw
+  request. Only temporary failures (including network/503) or an unconfirmed save
+  offer an unchanged manual retry.
+- The draft is tab-local. A confirmed external logout or different account removes
+  the receiving tab's draft from sessionStorage; a same-owner credential rotation or
+  transient failure does not. A different backend cannot restore it. Neither skip,
+  login, nor a legacy device cache uploads a name. Backend OFF retains local editing.
+  Rollback is code-only: older clients ignore the additive read fields; rolling back
+  the endpoint leaves saved names intact and new clients must not report a local save.
 
 ## Public places catalog (BD-ORDERS-PUBLIC-PLACES-01, #1160)
 

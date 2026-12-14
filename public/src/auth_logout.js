@@ -1,13 +1,13 @@
 // Shared server-first detach. Late/unaccepted OTP and account switch are deferred.
-import { isBackendEnabled } from './api_config.js';
+import { getApiBase, getSessionToken, isBackendEnabled } from './api_config.js';
 import { logoutSession } from './api_client.js';
-import { getAuthToken, getAuthUserId, getAuthOwnerVersion,
+import { getAuthUserId, getAuthOwnerVersion,
   isLogoutAuthCurrent } from './auth_token.js';
 import { performLocalLogout } from './mock_auth.js';
 
 export function createAuthLogout({
   backendEnabled = isBackendEnabled,
-  captureAuth = () => Object.freeze({ token: getAuthToken(),
+  captureAuth = () => Object.freeze({ base: getApiBase(), token: getSessionToken(),
     userId: getAuthUserId(), ownerVersion: getAuthOwnerVersion() }),
   authCurrent = isLogoutAuthCurrent,
   beginLogout = () => ({ isCurrent: () => true }),
@@ -29,7 +29,8 @@ export function createAuthLogout({
   }
 
   function current(run) {
-    return run.epoch === epoch && run.controller.isCurrent() && authCurrent(run.auth);
+    return run.epoch === epoch && run.controller.isCurrent()
+      && (run.auth.base === undefined || run.auth.base === getApiBase()) && authCurrent(run.auth);
   }
 
   function failRun(run, code) {

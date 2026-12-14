@@ -18,6 +18,10 @@
 // storage layout):
 //
 //   bazardrive.auth.v1              → auth_token.js (clearAuth() — the bearer-token session, R17)
+//   bazardrive.profile_name_draft.v1 → state.js, tab-only manual retry for the same server/account;
+//                                      stale generations are removed even on delayed logout delivery.
+//   bazardrive.local_data_owner.v1 → shared data ownership/generation, not a credential;
+//                                    full reset replaces it with an ownerless generation.
 //
 // Not cleared here, documented: bazardrive.auth.confirmed.v1 → auth_token.js — the ownerVersion
 // of the last server-confirmed auth record (new-tab continuity). A pointer only: no token, no
@@ -130,13 +134,13 @@ function clearTripDemoMode() {
 
 // Clears every user-scoped local storage artefact in one call. Each
 // underlying clearXxx() helper is independently fail-soft (try/catch on
-// localStorage access) so partial storage failures cannot leave the
-// boundary half-applied.
-export function clearUserScopedStorage({ expectedAuth } = {}) {
+// localStorage access); a confirmed replacement verifies the result before
+// admitting another owner to the shared slot.
+export function clearUserScopedStorage({ expectedAuth, verifyLogout = false } = {}) {
   // Credential removal is the gate for the whole detach boundary. If the
   // bearer cannot be proven gone, preserve the rest of the account cache and
   // let the caller stay fail-closed instead of pretending logout succeeded.
-  const authClear = clearAuth({ expected: expectedAuth });
+  const authClear = clearAuth({ expected: expectedAuth, verifyLogout });
   if (authClear === false) return false;
   // A replacement tab owns the origin-wide actor. Preserve all of its shared
   // account-scoped caches instead of letting this stale tab wipe them.
@@ -167,4 +171,25 @@ export function clearUserScopedCachesPreservingAuth() {
   clearDriverOfferStore();
   clearTripDemoMode();
   return true;
+}
+
+// Individual legacy clearers are fail-soft. Before relabelling a shared slot
+// for a confirmed replacement, verify the disk itself, not just their return.
+// Map/list stores may deliberately persist an empty envelope instead of null.
+export function verifyClearedAccountStores() {
+  const contents = [
+    localStorage.getItem('bazardrive.ride_history.v1'), localStorage.getItem('bazardrive.favorite_routes.v1'),
+    localStorage.getItem('bazardrive.favorite_route_notice.v1'), localStorage.getItem('bazardrive.active_ride.v1'),
+    localStorage.getItem('bazardrive.chat.v1'), localStorage.getItem('bazardrive.responses.v1'),
+    localStorage.getItem('bazardrive.trip_confirmation.v1'), localStorage.getItem('bazardrive.driver_handoff_snapshot.v1'),
+    localStorage.getItem('bazardrive.respond.v1'), localStorage.getItem('bazardrive.draft.v2'),
+    localStorage.getItem('bazardrive.repeat_route.v1'), localStorage.getItem('bazardrive.route_draft.v1'),
+    localStorage.getItem('bazardrive.order_form.v1'), localStorage.getItem('bazardrive.ride_orders.v1'),
+    localStorage.getItem('bazardrive.driver_receipts.v1'), localStorage.getItem('bazardrive.driver_offers.v1'),
+    localStorage.getItem('bazardrive.order_overlay.v1'), localStorage.getItem('bazardrive.myposts.v1'),
+    localStorage.getItem('bazardrive.inbox_read.v1'), localStorage.getItem(TRIP_DEMO_KEY),
+  ];
+  if (!contents.every(raw => raw === null || raw === '' || raw === '{}' || raw === '[]')) {
+    throw new Error('Previous local account has not been cleared');
+  }
 }

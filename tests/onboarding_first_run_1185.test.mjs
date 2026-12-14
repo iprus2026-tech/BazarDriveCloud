@@ -41,7 +41,7 @@ test('a registered profile and an unfinished registration with a phone are not t
 test('onboarding opens on the phone step for the first run, after the explicit entry points', () => {
   const init = src.slice(src.indexOf('// Explicit recovered authority resumes at profile'), src.indexOf('function returnToAuthVerification()'));
   // recovered login and ?step=phone keep their own first step, in that order
-  assert.match(init, /if \(recoveredLogin\) \{[\s\S]*?\} else if \(startAtPhone\) \{[\s\S]*?\} else if \(roleAlreadyChosen\(currentUser\) && !reloadedLoginResumable\(\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const phoneIdx = steps\(\)\.indexOf\('phone'\);\s*if \(phoneIdx >= 0\) step = phoneIdx;\s*\}/);
+  assert.match(init, /if \(nameOnly \|\| recoveredLogin\) \{[\s\S]*?\} else if \(startAtPhone\) \{[\s\S]*?\} else if \(roleAlreadyChosen\(currentUser\) && !reloadedLoginResumable\(\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const phoneIdx = steps\(\)\.indexOf\('phone'\);\s*if \(phoneIdx >= 0\) step = phoneIdx;\s*\}/);
 });
 
 test('a reloaded, already verified login keeps the role step (#1177)', () => {
