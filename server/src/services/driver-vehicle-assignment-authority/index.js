@@ -47,11 +47,11 @@
 import {
   lockDriverAuthority, readSelection, setSelection, clearSelection,
 } from '../../repositories/driver_active_vehicle.js';
-import { lockAssignmentForEntitlementCheck } from '../../repositories/vehicle_driver_assignments.js';
+import { lockAssignmentById } from '../../repositories/vehicle_driver_assignments.js';
 import { lockVehicleById } from '../../repositories/vehicles.js';
 import { findOpenShiftForDriver } from '../../repositories/driver_shifts.js';
 import { findActiveRideForDriver } from '../../repositories/rides.js';
-import { decideAssignmentUsability, defaultResolveVehicleBlockState } from '../../domain/assignment-usability.js';
+import { decideAssignmentUsability, defaultResolveVehicleBlockState, entitlementRefusal } from '../../domain/assignment-usability.js';
 
 export * as vehicleDriverAssignments from '../../repositories/vehicle_driver_assignments.js';
 export * as driverActiveVehicle from '../../repositories/driver_active_vehicle.js';
@@ -117,16 +117,14 @@ async function guardSelectionMutation(client, driverId) {
 // re-stamp, no entitlement/usability re-check.
 //
 // For a real transition, after the shared guard, in the frozen lock order: lock the target
-// vehicle_driver_assignments row (lockAssignmentForEntitlementCheck — computes entitled_now
-// against PostgreSQL's own clock), assert it belongs to this driver, lock its vehicle, and
+// vehicle_driver_assignments row, assert it belongs to this driver, lock its vehicle, and
 // require assignmentUsabilityDecision(serverTime) == USABLE — UNUSABLE and UNKNOWN both
 // reject (frozen Invariant 9). Only then the write. Every early return is a lock/read only,
 // so ZERO selection writes on any rejection.
 //
-// opts.resolveVehicleBlockState — the injected internal block-state resolver (see
-// domain/assignment-usability.js). Omitted -> defaultResolveVehicleBlockState, which always
-// answers UNKNOWN today -> this returns ASSIGNMENT_STATE_UNKNOWN, fail-closed, exactly like
-// openDriverShift with no resolver wired in.
+// The composed Backend's block-state read takes precedence over any caller option. An
+// uncomposed internal client may explicitly inject its own trusted dependency; absent
+// both, it keeps the frozen ASSIGNMENT_STATE_UNKNOWN fallback.
 //
 // Result: { ok: true, code: 'SELECTED', selection } on a real transition;
 // { ok: true, code: 'ALREADY_SELECTED', selection, idempotent: true } on the no-op; otherwise
@@ -136,7 +134,7 @@ async function guardSelectionMutation(client, driverId) {
 // openDriverShift's own vocabulary for the shared usability decision — not a parallel one.
 // -----------------------------------------------------------------------------------------
 export async function setDriverSelection(db, driverId, { assignmentId }, opts = {}) {
-  const { resolveVehicleBlockState = defaultResolveVehicleBlockState } = opts;
+  const resolveVehicleBlockState = db.resolveVehicleBlockState ?? opts.resolveVehicleBlockState ?? defaultResolveVehicleBlockState;
   return db.tx(async (client) => {
     const lockedDriverId = await lockDriverAuthority(client, driverId);
     if (!lockedDriverId) return { ok: false, code: 'DRIVER_NOT_FOUND' };
@@ -152,7 +150,7 @@ export async function setDriverSelection(db, driverId, { assignmentId }, opts = 
     const guard = await guardSelectionMutation(client, driverId);
     if (!guard.ok) return guard;
 
-    const assignment = await lockAssignmentForEntitlementCheck(client, assignmentId);
+    const assignment = await lockAssignmentById(client, assignmentId);
     if (!assignment) return { ok: false, code: 'ASSIGNMENT_NOT_FOUND' };
     if (assignment.driver_id !== driverId) return { ok: false, code: 'ASSIGNMENT_DRIVER_MISMATCH' };
 
@@ -163,7 +161,8 @@ export async function setDriverSelection(db, driverId, { assignmentId }, opts = 
     if (usability.decision === 'UNKNOWN') return { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
     if (usability.decision === 'UNUSABLE') return { ok: false, code: 'ASSIGNMENT_UNUSABLE', reason: usability.reason };
 
-    const selection = await setSelection(client, { driverId, assignmentId });
+    const selection = await setSelection(client, { driverId, assignmentId }, assignment.entitlement_window);
+    if (!selection) return await entitlementRefusal(client, assignment) ?? { ok: false, code: 'ASSIGNMENT_STATE_UNKNOWN' };
     return { ok: true, code: 'SELECTED', selection };
   });
 }

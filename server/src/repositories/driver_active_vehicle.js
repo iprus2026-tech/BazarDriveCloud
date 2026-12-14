@@ -22,8 +22,10 @@
 // Returns the locked user id, or null if no such user (caller decides how to treat that —
 // this primitive does not assume the caller has already resolved the driver's existence).
 export async function lockDriverAuthority(db, driverId) {
+  // Serialize driver operations without conflicting with the KEY SHARE that PostgreSQL
+  // takes for a hold's human-actor FK. A driver and that authorized actor may be the same user.
   const { rows } = await db.query(
-    `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+    `SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [driverId],
   );
   return rows[0]?.id ?? null;
@@ -52,14 +54,16 @@ export async function readSelection(db, driverId) {
 // selected_at is stamped fresh on every select AND every switch (contract: "selected_at —
 // When this selection was made") — a switch is a new selection, not a continuation of the
 // old one.
-export async function setSelection(db, { driverId, assignmentId }) {
+// The service supplies the locked PG range. Raw repository callers retain the original
+// unconditional write. In the service path the time check and the upsert are one statement.
+export async function setSelection(db, { driverId, assignmentId }, entitlementWindow = '(,)') {
   const { rows } = await db.query(
     `INSERT INTO driver_active_vehicle (driver_id, assignment_id, selected_at, updated_at)
-       VALUES ($1, $2, now(), now())
+       SELECT $1, $2, now(), now() WHERE $3::tstzrange @> clock_timestamp()
      ON CONFLICT (driver_id) DO UPDATE
        SET assignment_id = $2, selected_at = now(), updated_at = now()
      RETURNING *`,
-    [driverId, assignmentId],
+    [driverId, assignmentId, entitlementWindow],
   );
   return rows[0];
 }

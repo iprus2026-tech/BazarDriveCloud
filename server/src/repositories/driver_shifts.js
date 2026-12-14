@@ -93,12 +93,12 @@ export async function lockOpenShiftById(db, shiftId) {
 // the two partial unique indexes are the DB's own final backstop if it ever did race past
 // them — see services/driver-shift-authority/index.js for the 23505 -> domain-code
 // translation). opened_at/updated_at are DB-stamped (now()), never caller-supplied.
-export async function insertOpenShift(db, { driverId, vehicleId, assignmentId }) {
+export async function insertOpenShift(db, { driverId, vehicleId, assignmentId }, entitlementWindow = '(,)') {
   const { rows } = await db.query(
     `INSERT INTO driver_shift (driver_id, vehicle_id, assignment_id, status, opened_at, updated_at)
-       VALUES ($1, $2, $3, 'OPEN', now(), now())
+       SELECT $1, $2, $3, 'OPEN', now(), now() WHERE $4::tstzrange @> clock_timestamp()
      RETURNING *`,
-    [driverId, vehicleId, assignmentId],
+    [driverId, vehicleId, assignmentId, entitlementWindow],
   );
   return rows[0];
 }

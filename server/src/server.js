@@ -21,6 +21,7 @@ import realtimePlugin from './plugins/realtime.js';
 import healthRoutes from './routes/health.js';
 import metricsRoutes from './routes/metrics.js';
 import { SERVICES } from './services/index.js';
+import { resolveVehicleBlockState } from './services/vehicle-block-state-authority/index.js';
 import chatService from './services/chat/index.js';
 import whatsappWebhookRoutes from './routes/webhooks/whatsapp.js';
 import telegramWebhookRoutes from './routes/webhooks/telegram.js';
@@ -59,6 +60,14 @@ export async function buildApp(overrides = {}) {
   // Infra singletons — db is ACTIVE; cache/storage/bus are structured-but-dark
   // (decorated so a later phase just *starts using* them; nothing consumes them now).
   await app.register(dbPlugin, { databaseUrl: config.databaseUrl });
+  // The existing internal selection/shift entry points receive app.db. Bind only the read
+  // authority here; the query itself always uses the consumer's *locked transaction client*.
+  // This exposes neither a driver route nor an Ops writer.
+  app.db.resolveVehicleBlockState = async (vehicleId, client) => {
+    const state = await resolveVehicleBlockState(vehicleId, client);
+    if (state === 'UNKNOWN') app.log.warn('Vehicle block read indeterminate; refusing driver admission');
+    return state;
+  };
   app.decorate('cache', createCache(config));
   app.decorate('storage', createStorage(config));
   app.decorate('bus', createBus());
