@@ -3,6 +3,7 @@
 // and seam source against controlled transport, storage, clock and DOM boundaries. No browser,
 // PostgreSQL, network or real-time sleeps. The server side is pinned by server/test.
 
+import { confirmOrderAccount } from '../tests/helpers/confirmed-order-account.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -468,7 +469,7 @@ async function seamChecks() {
   await check('#1188 backend ON: cancelOwnLocalOrder does nothing — the server owns the cancel', async () => {
     storage.clear();
     storage.set(ORDERS_KEY, JSON.stringify([{ id: 'order-x', status: 'CREATED', pickup: { label: 'A' }, dropoff: { label: 'B' }, passenger: { isCurrentUser: true } }]));
-    globalThis.__BD_API_BASE__ = 'https://api.fixture.invalid';
+    await confirmOrderAccount();
     globalThis.fetch = () => { throw new Error('the local cancel never calls the network'); };
     assert.equal(mockApi.cancelOwnLocalOrder('order-x'), null);
     assert.equal(mockApi.getOrderById('order-x').status, 'CREATED');
@@ -477,7 +478,7 @@ async function seamChecks() {
 
   await check('ON: POST /orders/:id/cancel, and only a confirmed CANCELED order moves the local copy', async () => {
     seedOrder();
-    globalThis.__BD_API_BASE__ = 'https://api.fixture.invalid';
+    await confirmOrderAccount();
     let captured = null;
     globalThis.fetch = async (url, opts) => {
       captured = { url, method: opts.method, body: opts.body };
@@ -498,7 +499,7 @@ async function seamChecks() {
   ]) {
     await check(`ON: ${label} rejects and leaves the local copy CREATED`, async () => {
       seedOrder();
-      globalThis.__BD_API_BASE__ = 'https://api.fixture.invalid';
+      await confirmOrderAccount();
       globalThis.fetch = async () => response(status, body);
       const { error } = await observe(mockApi.cancelOrderOnBackend('order-x'));
       assert.equal(error?.code, code);
@@ -517,7 +518,7 @@ function responsesHarness(overrides = {}) {
   const orderCancelEl = new FakeElement('div');
   orderCancelEl._attached = true;
   const context = vm.createContext({
-    console, escapeHtml, CLOSE_SVG: '',
+    console, captureAccountEffect: () => () => true, escapeHtml, CLOSE_SVG: '',
     PROFILE_CTA_LABEL: roleGate.PROFILE_CTA_LABEL, ROLE_GATE_TEXT: roleGate.ROLE_GATE_TEXT,
     PASSENGER_ROLE_REQUIRED: roleGate.PASSENGER_ROLE_REQUIRED, roleGateCode: roleGate.roleGateCode,
     ORDER_NOT_CANCELABLE: mockApi.ORDER_NOT_CANCELABLE,

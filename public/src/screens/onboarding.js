@@ -785,6 +785,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
           ['PASSENGER_AUTHORITY_REQUIRED', 'ROLE_AUTHORITY_REQUIRED'].includes(ecode)
             ? 'Сервер не подтвердил выбранную роль.'
           : ecode === 'ROLE_SWITCH_FAILED' ? 'Не удалось переключить роль. Повторите попытку.'
+          : ecode === 'LOCAL_DATA_ORIGIN_UNKNOWN' ? 'Не удалось установить прежний сервер профиля. Данные на устройстве сохранены и скрыты. Чтобы начать заново без этих данных, подтвердите выход.'
           : ecode === 'AUTH_STORAGE_FAILED' ? 'Не удалось сохранить вход. Проверьте доступ к хранилищу и запросите новый код.'
           : ecode === 'AUTH_IDENTITY_MISMATCH' ? 'Учётная запись не совпала. Повторите проверку входа.'
           : 'Не удалось подтвердить вход. Повторите проверку сессии.'

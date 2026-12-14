@@ -18,6 +18,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 async function flush() { for (let i = 0; i < 35; i++) await Promise.resolve(); }
+const fixtureBase = 'https://api.invalid';
 const userDTO = (id = 'user-a') => ({ userId: id, sessionId: 'session-' + id,
   activeRole: 'driver', phoneVerified: true });
 const response = (payload, status = 200) => ({ ok: status < 400, status,
@@ -192,7 +193,7 @@ async function authStorageSyncCase(name) {
   const auth = await import('../public/src/auth_token.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger',
     phoneVerified: true, firstName: 'Current passenger' });
-  localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'original-token', userId: 'a', phone: null }));
+  localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ base: fixtureBase, token: 'original-token', userId: 'a', phone: null }));
   const profile = user.get();
   const savedProfile = localStorage.getItem('bazardrive.user.v1');
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
@@ -216,7 +217,7 @@ async function authStorageSyncCase(name) {
   const route = location.hash;
   const sameActor = name === 'same-actor';
   let next = name === 'logout' ? null : JSON.stringify({
-    token: 'refreshed-token', userId: sameActor ? 'a' : 'b', phone: null,
+    base: fixtureBase, token: 'refreshed-token', userId: sameActor ? 'a' : 'b', phone: null,
   });
   if (name === 'same-actor-rotation') {
     const thisTabSession = sessionStorage;
@@ -302,6 +303,7 @@ async function authStorageSyncCase(name) {
 }
 
 async function authRollbackCase(name) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   globalThis.localStorage = storage(); globalThis.sessionStorage = storage();
   const auth = await import('../public/src/auth_token.js');
   const { createAuthSessionBootstrap } = await import('../public/src/auth_session_bootstrap.js');
@@ -376,11 +378,11 @@ async function rejectedBootCase(name) {
   globalThis.localStorage = storage();
   globalThis.sessionStorage = storage();
   const auth = await import('../public/src/auth_token.js');
-  const { user } = await import('../public/src/state.js');
+  const { user, prepareLocalData, resumeLocalData } = await import('../public/src/state.js');
   const { createAuthSessionBootstrap, sessionRouteAdmission } =
     await import('../public/src/auth_session_bootstrap.js');
   const { apiFetch } = await import('../public/src/api_client.js');
-  assert.equal(auth.setAuth({ token: 'rejected-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'rejected-token', userId: 'a' }), true);
   user.set({ welcomeSeen: true, onboarded: true, role: 'driver', phoneVerified: true });
   const profileBefore = user.get();
   const savedProfile = localStorage.getItem('bazardrive.user.v1');
@@ -412,6 +414,8 @@ async function rejectedBootCase(name) {
     return url.endsWith('/auth/session') ? pending.promise : response({ items: [] });
   };
   const c = createAuthSessionBootstrap({ timeoutMs: name === 'timeout' ? 5 : 10000,
+    prepareConfirmedData: (id, context) => prepareLocalData(id, { ...context, replace: assert.fail }),
+    activateConfirmedData: resumeLocalData,
     detachAuth: () => {
       drops++;
       // Shared auth can change after the response and before durable detach.
@@ -484,6 +488,7 @@ const takeoverCacheKeys = ['bazardrive.ride_history.v1', 'bazardrive.favorite_ro
   'bazardrive.order_overlay.v1', 'profileTripDemo'];
 
 async function markerlessVersionedCase(name, saved) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   installDOM({ parseMarkup: true });
   if (saved) {
     for (const [key, value] of Object.entries(JSON.parse(Buffer.from(saved, 'base64').toString()))) localStorage.setItem(key, value);
@@ -493,7 +498,8 @@ async function markerlessVersionedCase(name, saved) {
   const { createAuthSessionBootstrap: create } = await import('../public/src/auth_session_bootstrap.js');
   const session = () => ({ user: { ...userDTO('a'), activeRole: 'passenger', phoneVerified: true } });
   if (name === 'legacy' || name.startsWith('invalid-')) {
-    const record = { token: 'legacy-token', userId: 'a', phone: null };
+    // No tab version (legacy continuity), but the network endpoint is known.
+    const record = { base: fixtureBase, token: 'legacy-token', userId: 'a', phone: null };
     if (name !== 'legacy') {
       const values = { null: null, empty: '', text: 'not-a-uuid', number: 17, object: {}, array: [] };
       record.ownerVersion = values[name.slice('invalid-'.length)];
@@ -517,7 +523,7 @@ async function markerlessVersionedCase(name, saved) {
       }
       rawSet(key, value);
     };
-    assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
     assert.ok(markerBeforeWrite, 'ordinary markerless setAuth must establish matching candidate ownership first');
     localStorage.setItem = rawSet;
     assert.equal(auth.detachRejectedAuth(), true);
@@ -568,11 +574,12 @@ async function markerlessVersionedCase(name, saved) {
 }
 
 async function authOwnershipFailureCase(name) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   installDOM({ parseMarkup: true });
   const auth = await import('../public/src/auth_token.js');
   const [previous, failure] = name.split(':');
   if (previous !== 'null') {
-    assert.equal(auth.setAuth({ token: 'previous-token', userId: 'a' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'previous-token', userId: 'a' }), true);
     if (previous === 'rejected') assert.equal(auth.detachRejectedAuth(), true);
     else {
       const { createAuthSessionBootstrap: create } = await import('../public/src/auth_session_bootstrap.js');
@@ -605,7 +612,7 @@ async function authOwnershipFailureCase(name) {
     rawSet(key, value); candidateWritten = true;
   };
   localStorage.getItem = key => candidateWritten && key === auth.AUTH_STORAGE_KEY ? null : rawGet(key);
-  assert.equal(auth.setAuth({ token: 'new-token', userId: 'c' }), false);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'new-token', userId: 'c' }), false);
   localStorage.setItem = rawSet; localStorage.getItem = rawGet;
   sessionStorage.setItem = markerSet; sessionStorage.getItem = markerGet; sessionStorage.removeItem = markerRemove;
   if (failure !== 'marker-write') assert.equal(markerFirst, true, 'every write establishes candidate ownership first');
@@ -649,7 +656,7 @@ async function rejectedReloadCase(role, saved) {
       globalThis.fetch = () => { throw new Error('backend OFF reload must not request a session'); };
     } else if (role === 'valid') {
       const { setAuth } = await import('../public/src/auth_token.js');
-      assert.equal(setAuth({ token: 'valid-token', userId: 'a' }), true);
+      assert.equal(setAuth({ base: fixtureBase, token: 'valid-token', userId: 'a' }), true);
       globalThis.fetch = async () => response({ user: { ...userDTO('a'), activeRole: 'passenger' } });
     } else globalThis.fetch = () => { throw new Error('rejected reload must have no bearer'); };
     await import('../public/src/app.js'); await flush();
@@ -688,7 +695,7 @@ async function rejectedReloadCase(role, saved) {
   user.set({ welcomeSeen: true, onboarded: true, role: initialRole, phoneVerified: true });
   const profile = localStorage.getItem('bazardrive.user.v1');
   const { setAuth, getAuthToken } = await import('../public/src/auth_token.js');
-  assert.equal(setAuth({ token: 'rejected-token', userId: 'a' }), true);
+  assert.equal(setAuth({ base: fixtureBase, token: 'rejected-token', userId: 'a' }), true);
   const authBefore = localStorage.getItem('bazardrive.auth.v1');
   // The first load always obtains the authoritative rejection, even for the OFF reload case.
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
@@ -712,7 +719,7 @@ async function rejectedCompareDeleteCase(name) {
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const auth = await import('../public/src/auth_token.js');
   const { createAuthSessionBootstrap } = await import('../public/src/auth_session_bootstrap.js');
-  assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
   const replacement = JSON.stringify({ token: 'replacement-token', userId: name === 'same-user' ? 'a' : 'b', phone: null });
   const rawRemove = localStorage.removeItem, rawSet = sessionStorage.setItem;
   let raced = false, authRemovals = 0;
@@ -743,11 +750,12 @@ async function rejectedCompareDeleteCase(name) {
 }
 
 async function rejectedDetachRetryCase(name) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   globalThis.localStorage = storage();
   globalThis.sessionStorage = storage();
   const auth = await import('../public/src/auth_token.js');
   const { createAuthSessionBootstrap } = await import('../public/src/auth_session_bootstrap.js');
-  assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
   const rawSet = sessionStorage.setItem, rawGet = sessionStorage.getItem;
   const original = localStorage.getItem(auth.AUTH_STORAGE_KEY);
   let allowDetach = false, writes = 0, drops = 0, callbacks = 0, requests = 0;
@@ -807,7 +815,7 @@ async function rejectedStorageCase(role) {
   const { apiFetch } = await import('../public/src/api_client.js');
   user.set({ welcomeSeen: true, onboarded: true, role, phoneVerified: true });
   const profile = localStorage.getItem('bazardrive.user.v1');
-  assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
   const original = localStorage.getItem(auth.AUTH_STORAGE_KEY), requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, bearer: options.headers.Authorization });
@@ -842,9 +850,10 @@ async function rejectedStorageCase(role) {
 }
 
 async function rejectedLoginCase(name) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   globalThis.localStorage = storage(); globalThis.sessionStorage = storage();
   const auth = await import('../public/src/auth_token.js');
-  assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
   assert.equal(auth.detachRejectedAuth(), true);
   const original = localStorage.getItem(auth.AUTH_STORAGE_KEY);
   assert.equal(auth.pinAuthTabUser('b'), false, 'pinning cannot lift rejected detach');
@@ -875,7 +884,7 @@ async function rejectedLoginCase(name) {
       if (key === rejectionMarkerKey && name === 'marker-read-denied') throw new Error('fixture marker read denied');
       return rawGetMarker(key);
     };
-    assert.equal(auth.setAuth({ token: 'intended-token', userId: 'intended-user' }), false);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'intended-token', userId: 'intended-user' }), false);
     assert.equal(rawGetMarker(rejectionMarkerKey), '1', 'failed login retains durable marker');
     assert.equal(auth.getAuthToken(), null); assert.equal(auth.getAuthUserId(), null);
     localStorage.setItem = rawSet; localStorage.getItem = rawGet;
@@ -904,7 +913,7 @@ async function rejectedLoginCase(name) {
     const result = await login({ token: 'intended-token', user: { userId: 'intended-user',
       activeRole: 'passenger', phoneVerified: true, roles: ['passenger'] } });
     assert.equal(result.ok, true); assert.equal(c.passengerConfirmed(), true);
-  } else assert.equal(auth.setAuth({ token: 'intended-token', userId: 'intended-user' }), true);
+  } else assert.equal(auth.setAuth({ base: fixtureBase, token: 'intended-token', userId: 'intended-user' }), true);
   localStorage.getItem = rawGet;
   assert.equal(verificationSawMarker, true);
   assert.match(sessionStorage.getItem(rejectionMarkerKey), name === 'otp' ? /^bound:/ : /^candidate:/);
@@ -940,9 +949,10 @@ async function rejectedMarkerReadCase() {
 }
 
 async function racedLoginWriteCase(name) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   globalThis.localStorage = storage(); globalThis.sessionStorage = storage();
   const auth = await import('../public/src/auth_token.js');
-  assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
   assert.equal(auth.detachRejectedAuth(), true);
   const rawGet = localStorage.getItem;
   const replacement = JSON.stringify({ token: 'replacement-token', userId: name === 'same-user' ? 'a' : 'b', phone: null });
@@ -955,7 +965,7 @@ async function racedLoginWriteCase(name) {
     }
     return value;
   };
-  auth.setAuth({ token: 'intended-token', userId: 'a' });
+  auth.setAuth({ base: fixtureBase, token: 'intended-token', userId: 'a' });
   localStorage.getItem = rawGet;
   assert.equal(raced, true, 'replacement follows successful candidate readback');
   assert.equal(rawGet(auth.AUTH_STORAGE_KEY), replacement, 'replacement is byte-identical');
@@ -975,6 +985,7 @@ async function racedLoginWriteCase(name) {
 }
 
 async function ownerVersionCase(name, saved) {
+  globalThis.__BD_API_BASE__ = fixtureBase;
   const dom = installDOM({ parseMarkup: true });
   if (saved) {
     const stores = JSON.parse(Buffer.from(saved, 'base64').toString());
@@ -1001,12 +1012,12 @@ async function ownerVersionCase(name, saved) {
     return;
   }
   if (!saved) {
-    assert.equal(auth.setAuth({ token: 'old-token', userId: 'old-user' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'old-user' }), true);
     assert.equal(auth.detachRejectedAuth(), true);
     const oldRaw = localStorage.getItem(auth.AUTH_STORAGE_KEY);
     assert.equal(auth.clearAuth(), auth.AUTH_CLEAR_FOREIGN);
     assert.equal(localStorage.getItem(auth.AUTH_STORAGE_KEY), oldRaw);
-    assert.equal(auth.setAuth({ token: 'candidate-token', userId: 'a', phone: '+79990000001' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'candidate-token', userId: 'a', phone: '+79990000001' }), true);
   }
   let record = JSON.parse(localStorage.getItem(auth.AUTH_STORAGE_KEY));
   let version = record.ownerVersion;
@@ -1224,8 +1235,8 @@ async function explicitLogoutCase(name) {
   const auth = await import('../public/src/auth_token.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger',
     phoneVerified: true, firstName: 'Logout fixture' });
-  assert.equal(auth.setAuth({ token: 'logout-A', userId: 'user-A' }), true);
-  auth.commitAuthCandidate(auth.getAuthOwnerVersion());
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'logout-A', userId: 'user-A' }), true);
+  if (name !== 'off') auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   const authBefore = localStorage.getItem(auth.AUTH_STORAGE_KEY);
   localStorage.setItem('bazardrive.ride_history.v1', '[{"secret":"A"}]');
   globalThis.__BD_API_BASE__ = name === 'off' ? '' : 'https://api.invalid';
@@ -1310,7 +1321,7 @@ async function appCase(name) {
   const originalProfile = localStorage.getItem('bazardrive.user.v1');
   const cachedId = name === 'legacy-mismatch' ? 'cached-id' : name.startsWith('retry-') ? 'retry-user' : 'user-a';
   if (name !== 'no-token') localStorage.setItem('bazardrive.auth.v1',
-    JSON.stringify({ token: 'fixture-token', userId: cachedId }));
+    JSON.stringify({ base: fixtureBase, token: 'fixture-token', userId: cachedId }));
   const originalAuth = localStorage.getItem('bazardrive.auth.v1');
   globalThis.__BD_API_BASE__ = name === 'off' ? '' : 'https://api.invalid';
   let products = 0;
@@ -1414,7 +1425,7 @@ async function appAuthenticatedIncompleteCase(entry) {
   const { register, go, setScreenChromeMount } = await import('../public/src/router.js');
   const { user } = await import('../public/src/state.js');
   user.set({ welcomeSeen: false, onboarded: false, role: null });
-  localStorage.setItem('bazardrive.auth.v1', JSON.stringify({ token: 'fixture-token', userId: 'user-a' }));
+  localStorage.setItem('bazardrive.auth.v1', JSON.stringify({ base: fixtureBase, token: 'fixture-token', userId: 'user-a' }));
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const sessionRequests = [];
   globalThis.fetch = async (url) => {
@@ -1474,7 +1485,7 @@ async function chatPreselectCase(name) {
   const { user } = await import('../public/src/state.js');
   const auth = await import('../public/src/auth_token.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'driver', phoneVerified: true, firstName: 'Chat fixture' });
-  assert.equal(auth.setAuth({ token: 'chat-A', userId: 'user-A' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'chat-A', userId: 'user-A' }), true);
   auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const requests = [];
@@ -1869,7 +1880,7 @@ async function profileRoleCaseBody(name) {
   const { SMOKE_ROLE_KEY } = await import('../public/src/smoke_role.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger', phoneVerified: true, firstName: 'Role fixture' });
   sessionStorage.setItem(SMOKE_ROLE_KEY, 'passenger');
-  assert.equal(auth.setAuth({ token: 'role-A', userId: 'user-A' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'role-A', userId: 'user-A' }), true);
   auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const notGranted = name.startsWith('not-granted');
@@ -2104,7 +2115,7 @@ async function roleGateCaseBody(name) {
   const { user } = await import('../public/src/state.js');
   const auth = await import('../public/src/auth_token.js');
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger', phoneVerified: true, firstName: 'Gate fixture' });
-  assert.equal(auth.setAuth({ token: 'gate-A', userId: 'user-A' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'gate-A', userId: 'user-A' }), true);
   auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const requests = [];
@@ -2240,7 +2251,7 @@ async function profileSyncCaseBody(name) {
     : name === 'adopt-passenger' ? 'passenger' : name === 'role-preview' ? 'driver' : 'passenger';
   user.set({ welcomeSeen: true, onboarded: true, role: localRole, phoneVerified: true, firstName: 'Sync fixture' });
   sessionStorage.setItem(SMOKE_ROLE_KEY, tabOverride);
-  assert.equal(auth.setAuth({ token: 'sync-A', userId: 'user-A' }), true);
+  assert.equal(auth.setAuth({ base: fixtureBase, token: 'sync-A', userId: 'user-A' }), true);
   auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const requests = [];
@@ -2408,7 +2419,7 @@ async function appDevDocsBootCase(name) {
   user.set({ welcomeSeen: true, onboarded: true, role: 'passenger', phoneVerified: true });
   const profileBefore = localStorage.getItem('bazardrive.user.v1');
   if (name !== 'no-bearer') localStorage.setItem('bazardrive.auth.v1',
-    JSON.stringify({ token: 'fixture-token', userId: 'user-a' }));
+    JSON.stringify({ base: fixtureBase, token: 'fixture-token', userId: 'user-a' }));
   const authBefore = localStorage.getItem('bazardrive.auth.v1');
   globalThis.__BD_API_BASE__ = name === 'off' ? '' : 'https://api.invalid';
   const hashEntry = name.startsWith('hash-');
@@ -2521,7 +2532,7 @@ async function guestPublicCase(name) {
   globalThis.__BD_API_BASE__ = off ? '' : 'https://api.invalid';
   const hasBearer = rejectedBearer || ['authenticated', 'reconciling', 'unknown'].includes(name);
   if (hasBearer) localStorage.setItem('bazardrive.auth.v1',
-    JSON.stringify({ token: 'fixture-token', userId: 'user-a' }));
+    JSON.stringify({ base: fixtureBase, token: 'fixture-token', userId: 'user-a' }));
   const authBefore = localStorage.getItem('bazardrive.auth.v1');
   const session = deferred(), requests = [];
   const order = { id: 'guest-order', status: 'CREATED', pickup: { label: 'A' },
@@ -2764,7 +2775,7 @@ async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
   const session = () => ({ ...userDTO(fixture.account), sessionId: 'name-session-' + generation, activeRole: role, profileName: stored });
   const fixture = { auth, dom, user, router, phone, writes, node, input, click, readNameDraft,
     account: 'a', refuse: null, confirm: null, denyOtp: false };
-  if (!wizard) localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: token(), userId: 'a', phone }));
+  if (!wizard) localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ base: fixtureBase, token: token(), userId: 'a', phone }));
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   location.hash = wizard ? '#/onboarding?step=phone' : '#/onboarding?step=name';
   globalThis.fetch = async (url, options) => {
@@ -3106,7 +3117,7 @@ async function loginHandoffCase(name) {
   };
   user.set({ welcomeSeen: true, onboarded: verifySwitch, role: 'passenger', firstName: 'Old account' });
   if (name === 'account-switch' || verifySwitch || rejectedFresh) localStorage.setItem('bazardrive.auth.v1',
-    JSON.stringify({ token: 'old-token', userId: 'old-user' }));
+    JSON.stringify({ base: fixtureBase, token: 'old-token', userId: 'old-user' }));
   globalThis.__BD_API_BASE__ = name === 'off-demo' ? '' : 'https://api.invalid';
   location.hash = '#/onboarding?step=phone';
   const pending = deferred();
@@ -3146,7 +3157,7 @@ async function loginHandoffCase(name) {
     assert.equal(auth.getAuthToken(), null); assert.equal(auth.getAuthUserId(), null);
     assert.equal(sessionStorage.getItem(rejectionMarkerKey), '1');
     if (name === 'foreign-cache-takeover') {
-      localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'foreign-token', userId: 'b', ownerVersion: crypto.randomUUID() }));
+      localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ base: fixtureBase, token: 'foreign-token', userId: 'b', ownerVersion: crypto.randomUUID() }));
       user.set({ firstName: 'Foreign profile', role: 'driver', onboarded: true });
       for (const key of takeoverCacheKeys) localStorage.setItem(key, JSON.stringify({ foreignAccount: 'b' }));
       for (const [key, value] of Object.entries(preservedDeviceState)) localStorage.setItem(key, value);
@@ -3344,7 +3355,7 @@ async function onboardingDetachCase(name) {
   user.set({ welcomeSeen: true, onboarded: kind === 'stable' || kind === 'verifyonly',
     role: 'passenger', firstName: 'Private A', phone: '9990000001' });
   if (installed) {
-    assert.equal(auth.setAuth({ token: 'A', userId: 'a' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'A', userId: 'a' }), true);
     assert.equal(auth.commitAuthCandidate(auth.getAuthOwnerVersion()), true);
   }
   globalThis.__BD_API_BASE__ = off ? '' : 'https://api.invalid';
@@ -3597,13 +3608,13 @@ async function repairHandoffCase(name) {
     oldSession.resolve(session('a')); await flush();
     assert.equal(dom.elements.app.children[0].dataset.authBootState, 'SESSION_UNKNOWN');
     assert.equal(products, 0); assert.equal(node('ob-firstname'), null);
-    if (name === 'retry-credential-before') auth.setAuth({ token: 'fixture-token-c', userId: 'c' });
+    if (name === 'retry-credential-before') auth.setAuth({ base: fixtureBase, token: 'fixture-token-c', userId: 'c' });
     await click('auth-boot-retry');
     if (name === 'retry-credential-before') {
       assert.equal(sessions, 1, 'obsolete credential ownership cannot send a retry');
     } else {
       assert.equal(sessions, 2, 'exactly one new session GET');
-      if (name === 'retry-credential-during') auth.setAuth({ token: 'fixture-token-c', userId: 'c' });
+      if (name === 'retry-credential-during') auth.setAuth({ base: fixtureBase, token: 'fixture-token-c', userId: 'c' });
       retrySession.resolve(session(name === 'retry-mismatch' ? 'other' : 'a'));
       await flush();
     }
@@ -4561,12 +4572,12 @@ if (process.argv[2] === '--onboarding-detach-case') {
     const auth = await import('../public/src/auth_token.js');
     globalThis.localStorage = storage();
     auth.clearAuth();
-    assert.equal(auth.setAuth({ token: 'token-a', userId: 'a' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'token-a', userId: 'a' }), true);
     localStorage.setItem('bazardrive.auth.v1',
       JSON.stringify({ token: 'token-b', userId: 'b', phone: null }));
     assert.equal(auth.getAuthToken(), null);
     assert.equal(auth.getAuthUserId(), null);
-    assert.equal(auth.setAuth({ token: 'token-b', userId: 'b' }), true,
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'token-b', userId: 'b' }), true,
       'explicit same-tab replacement can claim the new actor');
     assert.equal(auth.getAuthToken(), 'token-b');
     auth.clearAuth();
@@ -4576,7 +4587,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     const boundary = await import('../public/src/storage_boundary.js');
     globalThis.localStorage = storage();
     auth.clearAuth();
-    assert.equal(auth.setAuth({ token: 'token-a', userId: 'a' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'token-a', userId: 'a' }), true);
     localStorage.setItem('bazardrive.ride_orders.v1',
       JSON.stringify([{ id: 'b-private-order' }]));
     localStorage.setItem('bazardrive.auth.v1',
@@ -4588,7 +4599,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     assert.ok(localStorage.getItem('bazardrive.ride_orders.v1').includes('b-private-order'));
     assert.equal(auth.getAuthToken(), null);
 
-    assert.equal(auth.setAuth({ token: 'token-b', userId: 'b' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'token-b', userId: 'b' }), true);
     auth.clearAuth();
   });
 
@@ -4602,7 +4613,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     assert.equal(auth.clearAuth(), auth.AUTH_CLEAR_FOREIGN);
     assert.equal(JSON.parse(localStorage.getItem('bazardrive.auth.v1')).userId, 'b');
     assert.equal(auth.getAuthToken(), null);
-    assert.equal(auth.setAuth({ token: 'token-b', userId: 'b' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'token-b', userId: 'b' }), true);
     auth.clearAuth();
   });
 
@@ -4802,10 +4813,11 @@ if (process.argv[2] === '--onboarding-detach-case') {
     assert.equal(f.record().userId, 'a'); assert.equal(f.clears(), 0);
   });
   await check('real clearAuth reports a retained credential instead of completing logout', async () => {
+    globalThis.__BD_API_BASE__ = fixtureBase;
     const auth = await import('../public/src/auth_token.js');
     const sticky = storage();
     globalThis.localStorage = sticky;
-    assert.equal(auth.setAuth({ token: 'sticky-token', userId: 'sticky-user' }), true);
+    assert.equal(auth.setAuth({ base: fixtureBase, token: 'sticky-token', userId: 'sticky-user' }), true);
     const confirmed = createRuntime({ backendEnabled: () => true,
       requestSession: async () => passenger('sticky-user') });
     assert.equal((await confirmed.reconcile()).state, 'AUTHENTICATED');
@@ -4825,7 +4837,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
       const auth = await import('../public/src/auth_token.js');
       globalThis.localStorage = storage();
       auth.clearAuth();
-      assert.equal(auth.setAuth({ token: 'old-token', userId: 'a' }), true);
+      assert.equal(auth.setAuth({ base: fixtureBase, token: 'old-token', userId: 'a' }), true);
       const prior = createRuntime({ backendEnabled: () => true,
         requestSession: async () => passenger('a') });
       assert.equal((await prior.reconcile()).state, 'AUTHENTICATED');
@@ -5017,7 +5029,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
   const realAuthForApiMapping = await import('../public/src/auth_token.js');
   realAuthForApiMapping.clearAuth();
   assert.equal(realAuthForApiMapping.setAuth({
-    token: 'fixture-token', userId: 'fixture-user',
+    base: fixtureBase, token: 'fixture-token', userId: 'fixture-user',
   }), true);
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   for (const kind of ['503', 'network', '401']) {

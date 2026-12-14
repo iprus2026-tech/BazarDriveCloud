@@ -21,7 +21,8 @@ import {
   listMyPublicationsSync, listDriverReceipts, listDriverReceiptsResolved, countCompletedPassengerTrips, listHistoryFromBackend,
   countDriverHistoryTrips,
 } from '../mock_api.js';
-import { isBackendEnabled, getSessionToken } from '../api_config.js';
+import { getApiBase, isBackendEnabled } from '../api_config.js';
+import { getAuthToken } from '../auth_token.js';
 import { reportAppShellError, dismissAppShellError } from '../app_error_triggers.js';
 import { isDriverMode } from '../ride_actions.js';
 import { shortRideNumber } from '../passenger_order_utils.js';
@@ -3912,12 +3913,15 @@ export default function profile(renderContext, { logout = performLocalLogout, sw
     // Router generation + account identity fence late completions, including
     // reads that settle before the router attaches this root.
     const accountSnapshot = JSON.stringify(u);
-    const authSnapshot = getSessionToken();
+    // Local stale-UI fence, not bearer selection for transport. A credential
+    // change invalidates the old projection even in offline/demo mode.
+    const authSnapshot = getAuthToken();
+    const backendAddress = getApiBase();
     const smokeRole = getSmokeRole();
     const isCurrent = () => (renderContext ? renderContext.isCurrent() : document.body.contains(root))
       && JSON.stringify(user.get()) === accountSnapshot
-      && getSmokeRole() === smokeRole && getSessionToken() === authSnapshot
-      && isBackendEnabled() === model.backend;
+      && getSmokeRole() === smokeRole && getAuthToken() === authSnapshot
+      && getApiBase() === backendAddress;
     renderPassenger(root, u, model, isCurrent, logout, ownsScreen, switchRole);
     if (model.backend) {
       loadPassengerHistory(model).then(history => {

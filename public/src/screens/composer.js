@@ -1,4 +1,4 @@
-import { user } from '../state.js';
+import { user, captureAccountEffect } from '../state.js';
 import { go, setPendingAction } from '../router.js';
 import { createFeedPost, createRideOrder, LOCAL_USER_ID } from '../mock_api.js';
 import { escapeHtml } from '../util.js';
@@ -350,6 +350,7 @@ export default function composer() {
     return placeholder;
   }
 
+  const ownsDraft = captureAccountEffect();
   const draft = loadDraft();
 
   // BD-RIDE-HISTORY-05 — apply a one-time "repeat route" prefill from ride
@@ -739,6 +740,7 @@ export default function composer() {
 
   // ── Event: type chip ────────────────────────────────────────────
   typeRow.addEventListener('click', (e) => {
+    if (!ownsDraft()) return;
     const chip = e.target.closest('[data-type]');
     if (!chip) return;
     activeType = chip.dataset.type;
@@ -755,11 +757,13 @@ export default function composer() {
 
   // ── Event: auto-save on any input ──────────────────────────────
   form.addEventListener('input', () => {
+    if (!ownsDraft()) return;
     saveDraft(collectDraft());
   });
 
   // ── Event: manual draft save ────────────────────────────────────
   draftBtn.addEventListener('click', () => {
+    if (!ownsDraft()) return;
     saveDraft(collectDraft());
     flashDraftSaved();
   });
@@ -783,6 +787,7 @@ export default function composer() {
   // ── Event: submit ───────────────────────────────────────────────
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!ownsDraft()) return;
     clearError();
 
     const d = collectDraft();
@@ -810,9 +815,11 @@ export default function composer() {
       } else {
         createFeedPost(buildFeedPost(d));
       }
+      if (!ownsDraft() || root.isConnected === false) return;
       clearDraft();
       go('/feed');
     } catch (err) {
+      if (!ownsDraft() || root.isConnected === false) return;
       // BD-AUTH-POLICY-01B-C (K3-2): a role refusal is explained. A driver-mode «Попутчик» is not
       // pointed at the role switch (#1081); a passenger-mode view in a driver session is.
       if (roleGateCode(err) === PASSENGER_ROLE_REQUIRED) {

@@ -43,11 +43,12 @@ expect('api_client builds the URL from API_VERSION_PREFIX (not a re-hardcoded pa
   /API_VERSION_PREFIX/.test(cliSrc));
 expect('api_client has the Authorization: Bearer attach path',
   /Authorization/.test(cliSrc) && /Bearer/.test(cliSrc));
-expect('apiFetchCore resolves the default token only after the backend-OFF guard',
-  !/sessionToken\s*=\s*getSessionToken\(\)/.test(cliSrc)
-  && cliSrc.indexOf('if (!isBackendEnabled())') >= 0
-  && cliSrc.indexOf('sessionToken === undefined ? getSessionToken() : sessionToken')
-     > cliSrc.indexOf('if (!isBackendEnabled())'));
+expect('apiFetchCore selects a bearer for the captured endpoint only after the backend-OFF guard',
+  !/sessionToken\s*=\s*getSessionToken\(/.test(cliSrc)
+  && cliSrc.indexOf('const base = getApiBase()') >= 0
+  && cliSrc.indexOf('if (!base)') > cliSrc.indexOf('const base = getApiBase()')
+  && cliSrc.indexOf('sessionToken === undefined ? getSessionToken(base) : sessionToken')
+     > cliSrc.indexOf('if (!base)'));
 
 // ── Behavioural: import the pure modules and exercise the contract ──
 delete globalThis.__BD_API_BASE__;
@@ -128,7 +129,7 @@ globalThis.localStorage = { getItem: k => values.get(k) ?? null,
   setItem: (k, v) => values.set(k, String(v)), removeItem: k => values.delete(k) };
 globalThis.sessionStorage = { getItem: k => markers.get(k) ?? null,
   setItem: (k, v) => markers.set(k, String(v)), removeItem: k => markers.delete(k) };
-expect('logout fixture owns a versioned bearer', auth.setAuth({ token: 'logout-owned', userId: 'viewer' }));
+expect('logout fixture owns a versioned bearer', auth.setAuth({ base: cfg.getApiBase(), token: 'logout-owned', userId: 'viewer' }));
 globalThis.fetch = async (url, opts) => {
   captured = { url, opts };
   return { ok: true, status: 200, text: async () => '{"ok":true}' };
@@ -217,15 +218,15 @@ expect('mock_api.js keeps the mock/localStorage feed path as the OFF fallback',
   /return mergeFeedAndRideOrderPosts\(/.test(mockApiSrc));
 
 const swVer = Number((swSrc.match(/VERSION\s*=\s*'v(\d+)'/) || [])[1] || 0);
-expect('own-name recovery ships the boot, auth boundary, store, transport and both name-entry screens in v443+',
-  swVer >= 443 && ['app', 'api_client', 'api_config', 'auth_session_bootstrap', 'auth_token', 'mock_auth', 'state', 'screens/profile', 'screens/onboarding']
+expect('own-name recovery ships the boot, auth boundary, store, transport and both name-entry screens in v444+',
+  swVer >= 444 && ['app', 'api_client', 'api_config', 'auth_session_bootstrap', 'auth_token', 'mock_auth', 'state', 'screens/profile', 'screens/onboarding']
     .every(file => swSrc.includes(`'./src/${file}.js'`)));
 expect('sw.js VERSION bumped to v248+ (mock_api now imports the precached seam modules)', swVer >= 248,
   `v${swVer}`);
 expect('sw.js precaches api_config.js', /['"]\.\/src\/api_config\.js['"]/.test(swSrc));
 expect('sw.js precaches api_client.js', /['"]\.\/src\/api_client\.js['"]/.test(swSrc));
 expect('sw.js bypasses /api (never cached) — keeps a same-origin seam read fresh (Codex #786)',
-  /url\.pathname\.startsWith\(\s*['"]\/api\//.test(swSrc));
+  /url\.pathname\.includes\(\s*['"]\/api\//.test(swSrc));
 
 // ── R13 behavioural (Codex #786 fixes): listFeedPosts projects valid order rows, rejects
 // unexpected shapes (fails loud, no silent empty), and the OFF default never fetches. ──

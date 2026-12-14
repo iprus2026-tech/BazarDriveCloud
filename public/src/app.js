@@ -7,7 +7,7 @@ import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
 import {
-  user, projectSessionName, clearNameDraft, suspendLocalData,
+  user, projectSessionName, clearNameDraft, hideRetainedLocalData,
   prepareLocalData, resumeLocalData, discardRetiredNameDraft, localDataAvailable,
 } from './state.js';
 import { initSwUpdate } from './sw-update.js';
@@ -19,9 +19,9 @@ import { getSessionToken, isBackendEnabled } from './api_config.js';
 import { createAuthSessionBootstrap, sessionRouteAdmission } from './auth_session_bootstrap.js';
 import {
   AUTH_STORAGE_KEY, CONFIRMED_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth, authOwnerAfterStorageEvent,
-  DATA_OWNER_KEY, localDataOwner,
+  DATA_OWNER_KEY,
 } from './auth_token.js';
-import { setLocalLogoutObserver, resetLocalSession, replaceLocalAccountData, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
+import { setLocalLogoutObserver, resetLocalSession, recoverLocalLogout, replaceLocalAccountData, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
 import { createAuthLogout } from './auth_logout.js';
 import { putSessionActiveRole } from './api_client.js';
 import { roleCorrectedRoute } from './role_gate.js';
@@ -291,28 +291,23 @@ document.getElementById('fab').addEventListener('click', () => {
 // A fresh tab (a phone relaunch) first takes back a server-confirmed session as a candidate, so
 // its profile projection is kept; the session read below still has to confirm it, and a refusal
 // resets the projection through onRejectedSession. Without such a record nothing changes.
-function hideBoundLocalData() {
-  try { if (!localDataOwner()?.userId) return false; }
-  catch { /* unreadable ownership is not permission to display the slot */ }
-  suspendLocalData();
-  return true;
-}
-if (isBackendEnabled()) hideBoundLocalData();
+hideRetainedLocalData();
 if (isBackendEnabled() && isAuthTabRejected()) adoptConfirmedAuth();
 if (isBackendEnabled() && isAuthTabRejected()
     && user.get().role !== 'guest') user.resetCacheOnly();
 const bootSession = createAuthSessionBootstrap({
   // #1177 — lets a reload-reconstructed onboarding owner be confirmed again through the server.
   switchActiveRole: role => putSessionActiveRole(role),
-  suspendRetainedData: hideBoundLocalData,
+  suspendRetainedData: hideRetainedLocalData,
   prepareConfirmedData: (id, { login }) => prepareLocalData(id, { login, replace(accountSwitch) {
     replaceLocalAccountData();
     if (accountSwitch) consumePendingAction();
   } }),
   activateConfirmedData: resumeLocalData,
   dataAvailable: localDataAvailable,
+  recoverLogout: recoverLocalLogout,
   onRejectedSession: () => {
-    if (!hideBoundLocalData() && user.get().role !== 'guest') user.resetCacheOnly();
+    if (!hideRetainedLocalData() && user.get().role !== 'guest') user.resetCacheOnly();
   },
 });
 const authLogout = createAuthLogout({
@@ -357,7 +352,7 @@ window.addEventListener('storage', (event) => {
   // Legacy tabs keep their actor pin; rejected-tab logins also pin the opaque
   // write version. Even same-actor replacement must not adopt another write.
   if ((!getAuthToken() || !getAuthUserId())
-      && !(isAuthTabRejected() && user.get().role === 'guest') && !hideBoundLocalData()) user.resetCacheOnly();
+      && !(isAuthTabRejected() && user.get().role === 'guest') && !hideRetainedLocalData()) user.resetCacheOnly();
   // A verified wizard may keep its own draft mounted during reconciliation,
   // but must not keep showing it after another tab removes/replaces the actor.
   const before = bootSession.getSnapshot();
@@ -413,6 +408,8 @@ function showBootSession(snapshot) {
   message.setAttribute('aria-live', 'polite');
   message.textContent = snapshot.error?.code === 'LOCAL_DATA_BACKEND_REQUIRED'
     ? 'Данные аккаунта сохранены. Для доступа подключите его сервер и повторите проверку.'
+    : snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN'
+    ? 'Прежний сервер профиля неизвестен. Локальные данные сохранены и скрыты. Можно выйти и очистить их на этом устройстве.'
     : recovered ? 'Вход подтверждён. Можно продолжить.'
     : unknown ? (snapshot.error?.code === 'AUTH_STORAGE_FAILED'
       && [authLogout, onboardingDetach].some(c => c.getSnapshot().phase === 'local-error')
@@ -432,6 +429,22 @@ function showBootSession(snapshot) {
       else void bootSession.reconcile();
     });
     content.appendChild(retry);
+    if (snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN') {
+      const logout = document.createElement('button');
+      logout.id = 'auth-discard-legacy';
+      logout.className = 'bd-btn';
+      logout.textContent = 'Выйти и удалить локальные данные';
+      logout.addEventListener('click', async () => {
+        if (!window.confirm('Удалить сохранённые на этом устройстве профиль и черновики?')) return;
+        logout.disabled = true;
+        const result = await authLogout.logout();
+        if (!result.ok && view.isConnected) {
+          message.textContent = 'Выход не подтверждён. Локальные данные остаются закрыты.';
+          logout.disabled = false;
+        }
+      });
+      content.appendChild(logout);
+    }
   }
   if (recovered) {
     const proceed = document.createElement('button');
@@ -507,6 +520,11 @@ function onBootHashChange() {
 window.addEventListener('hashchange', onBootHashChange);
 bootSession.subscribe((snapshot) => {
   if (snapshot.state === 'AUTHENTICATED') projectSessionName(snapshot.user, snapshot.user.profileName);
+  if (snapshot.error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN') {
+    onboardingHandoffOwner = null; // offer an explicit choice, not another OTP or an implicit Back/reset
+    showBootSession(snapshot);
+    return;
+  }
   // Keep the current OTP/profile draft mounted while its owner awaits handoff.
   // A later route generation cannot suppress the normal boot/admission UI.
   if (onboardingHandoffOwner?.isCurrent()) return;

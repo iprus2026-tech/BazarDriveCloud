@@ -47,10 +47,12 @@ export function clearSmokeRole() {
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(SMOKE_ROLE_KEY);
+      return sessionStorage.getItem(SMOKE_ROLE_KEY) === null;
     }
   } catch {
-    // fail soft — same posture as get/set above.
+    return false;
   }
+  return true;
 }
 
 // Capture ?smokeRole= from the current navigation. Only SETS on a valid

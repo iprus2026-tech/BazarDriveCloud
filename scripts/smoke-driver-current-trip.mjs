@@ -101,7 +101,7 @@ await check('passenger, Guest and incomplete profiles cannot see driver return',
 await check('backend reads use the authenticated participant snapshot, not the local status', async () => {
   globalThis.__BD_API_BASE__ = 'https://fixture.invalid';
   assert.equal(driverTripScope(), null);
-  setAuth({ token: 'fixture-token', userId: 'driver-fixture' });
+  setAuth({ base: globalThis.__BD_API_BASE__, token: 'fixture-token', userId: 'driver-fixture' });
   const before = writes;
   for (const serverRide of serverViews()) {
     assert.equal(serverRide.role, 'passenger', 'wire role is a stored projection, not the requesting actor');
@@ -219,13 +219,13 @@ await check('passenger and Guest sessions cannot use a backend discovery hint', 
 });
 await check('late backend responses cannot survive a role/token change or abort', async () => {
   for (const change of ['role', 'token', 'abort']) {
-    user.set({ role: 'driver' }); setAuth({ token: 'fixture-token', userId: 'driver-fixture' });
+    user.set({ role: 'driver' }); setAuth({ base: globalThis.__BD_API_BASE__, token: 'fixture-token', userId: 'driver-fixture' });
     let finish;
     globalThis.fetch = () => new Promise(resolve => { finish = resolve; });
     const controller = new AbortController();
     const pending = loadDriverTrip({ signal: controller.signal });
     if (change === 'role') setSmokeRole('passenger');
-    if (change === 'token') setAuth({ token: 'different-token' });
+    if (change === 'token') setAuth({ base: globalThis.__BD_API_BASE__, token: 'different-token' });
     if (change === 'abort') controller.abort();
     finish(response({ ride: serverViews()[0] }));
     assert.equal((await pending).state, 'empty'); clearSmokeRole();

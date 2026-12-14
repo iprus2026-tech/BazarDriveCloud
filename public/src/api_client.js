@@ -14,7 +14,7 @@
 //
 // NO Web-Storage access — the token comes from api_config.getSessionToken() (null until R17).
 
-import { getApiBase, isBackendEnabled, getSessionToken, API_VERSION_PREFIX } from './api_config.js';
+import { getApiBase, getSessionToken, API_VERSION_PREFIX } from './api_config.js';
 
 // A failed API call. `status` is the HTTP status (0 = never sent: disabled / network /
 // abort), `code` mirrors the server's machine code, `retryable` whether a retry may help.
@@ -36,7 +36,8 @@ export class ApiError extends Error {
 async function apiFetchCore(path, {
   method = 'GET', body, headers, signal, expectedStatus, sessionToken,
 } = {}) {
-  if (!isBackendEnabled()) {
+  const base = getApiBase();
+  if (!base) {
     throw new ApiError({
       status: 0,
       code: 'BACKEND_DISABLED',
@@ -48,8 +49,8 @@ async function apiFetchCore(path, {
   // Normalize so a caller passing 'auth/session' (no leading slash) can't yield
   // '/api/v1auth/session'.
   const rel = path.startsWith('/') ? path : '/' + path;
-  const url = getApiBase() + API_VERSION_PREFIX + rel;
-  const token = sessionToken === undefined ? getSessionToken() : sessionToken;
+  const url = base + API_VERSION_PREFIX + rel;
+  const token = sessionToken === undefined ? getSessionToken(base) : sessionToken;
   const finalHeaders = {
     Accept: 'application/json',
     ...(body !== undefined ? { 'Content-Type': 'application/json' } : null),
@@ -63,6 +64,8 @@ async function apiFetchCore(path, {
       method,
       headers: finalHeaders,
       credentials: 'include',
+      cache: 'no-store',
+      redirect: 'error', // neither send a bearer nor accept an OTP credential across a backend redirect
       signal,
       ...(body !== undefined ? { body: JSON.stringify(body) } : null),
     });

@@ -40,6 +40,7 @@ export function createAuthSessionBootstrap({
   prepareConfirmedData = () => ({}),
   activateConfirmedData = () => true,
   dataAvailable = () => true,
+  recoverLogout = () => true,
   // #1177 — the host's PUT /auth/session/active-role transport for a reload-reconstructed owner
   // (retainAuthenticatedCleanupOwner). Null keeps that owner cleanup-only, as before.
   switchActiveRole = null,
@@ -192,7 +193,12 @@ export function createAuthSessionBootstrap({
       // and decide what to preserve or clear only after the matching GET.
       // Never emit a transient logout during same-account credential rotation.
       const needsBoundary = !priorToken || !priorUserId || priorUserId !== u.userId;
-      const deferredBoundary = needsBoundary && suspendRetainedData();
+      let deferredBoundary;
+      try { deferredBoundary = needsBoundary && suspendRetainedData({ requireDurable: true }); }
+      catch {
+        fail('AUTH_STORAGE_FAILED');
+        return { ok: false, code: 'AUTH_STORAGE_FAILED', handoffInstalled: false };
+      }
       if (needsBoundary && !deferredBoundary) {
         const resetOk = resetAccount({
           accountSwitch: Boolean(priorUserId && priorUserId !== u.userId),
@@ -525,12 +531,14 @@ export function createAuthSessionBootstrap({
     // timing, decides whether a result can be applied.
     active?.cancel();
     active = null;
+    if (logoutStoragePending) return fail('AUTH_STORAGE_FAILED');
+    try { if (!recoverLogout()) return fail('AUTH_STORAGE_FAILED'); }
+    catch { return fail('AUTH_STORAGE_FAILED'); }
     if (!backendEnabled()) {
       if (suspendRetainedData()) return fail('LOCAL_DATA_BACKEND_REQUIRED');
       publish('LOCAL_DEMO_BOOT');
       return snapshot;
     }
-    if (logoutStoragePending) return fail('AUTH_STORAGE_FAILED');
     // Missing getters are not proof that durable tab detachment succeeded.
     // A fresh tab first offers a server-confirmed record back as a candidate (it is confirmed below
     // like any candidate); without one, the markerless tab detaches exactly as before.
@@ -631,7 +639,9 @@ export function createAuthSessionBootstrap({
             if (expected?.deferredBoundary && data.sameOwner) expected.restoredLocalAccount = true;
             if (ownerVersion && (!commitCandidate(ownerVersion) || readOwnerVersion() !== ownerVersion
                 || token !== readToken() || userId !== readUserId())) return fail('AUTH_IDENTITY_MISMATCH');
-          } catch { return fail('AUTH_STORAGE_FAILED'); }
+          } catch (error) {
+            return fail(error?.code === 'LOCAL_DATA_ORIGIN_UNKNOWN' ? error.code : 'AUTH_STORAGE_FAILED');
+          }
           publish('AUTHENTICATED', user);
         } else publish('SESSION_UNKNOWN', null, { code: 'SESSION_PROTOCOL', retryable: true });
       } else {

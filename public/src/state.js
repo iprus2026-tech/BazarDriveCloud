@@ -1,5 +1,6 @@
 import { getApiBase, getSessionToken, isBackendEnabled } from './api_config.js';
-import { getAuthUserId, localDataOwner, writeDataOwner } from './auth_token.js';
+import { getAuthUserId, getAuthOwnerVersion, localDataOwner, previousAccountSubject,
+  storedBackendAddress, writeDataOwner } from './auth_token.js';
 
 const KEY = 'bazardrive.user.v1';
 const NAME_DRAFT_KEY = 'bazardrive.profile_name_draft.v1';
@@ -8,6 +9,7 @@ let sessionName = null;
 let memoryNameDraft = null; // fallback if a tab cannot persist the draft
 let dataHidden = false;
 let admittedOwner = null;
+let inspectedLegacyStorage = null;
 
 // One origin-wide slot for local profile/ride data. Its generation outlives
 // credential rotation but not logout. This record never authenticates anyone.
@@ -17,12 +19,60 @@ export function suspendLocalData() {
   user.resetCacheOnly();
 }
 
+// Migrate attribution before OTP can replace the only historical subject.
+// The v442 draft records the original endpoint even after its PUT got 401.
+// A completed account without endpoint evidence stays sealed, not guessed.
+export function hideRetainedLocalData({ requireDurable = false } = {}) {
+  try {
+    const owner = localDataOwner();
+    if (!owner) {
+      // Upgrade the data found at first use, not a later foreign record
+      // delivered to a running Guest tab. Recheck before replacing a bearer.
+      if (!requireDurable && inspectedLegacyStorage === localStorage) return false;
+      const subject = previousAccountSubject();
+      const profile = JSON.parse(localStorage.getItem(KEY));
+      if (!profile?.onboarded || profile.role === 'guest') {
+        inspectedLegacyStorage = localStorage;
+        return false;
+      }
+      const rawDraft = sessionStorage.getItem(NAME_DRAFT_KEY);
+      let draft;
+      try { draft = JSON.parse(rawDraft); } catch { /* malformed is not endpoint evidence */ }
+      const draftBase = !draft?.generation && typeof draft?.userId === 'string' && storedBackendAddress(draft.base);
+      if (!subject && !draftBase) {
+        inspectedLegacyStorage = localStorage;
+        return false;
+      }
+      const confirmed = subject?.confirmed === true;
+      const base = subject?.base || (confirmed && draft?.userId === subject.userId && draftBase) || '';
+      // Another still-open v442 tab may have the matching draft. A cold tab
+      // without it must not prevent that attribution. Seal durably no later
+      // than the OTP boundary, before the historical record can be replaced.
+      if (!base && !requireDurable) {
+        suspendLocalData();
+        return true;
+      }
+      writeDataOwner({ base, userId: confirmed ? subject.userId : null,
+        legacyDraft: confirmed, unverified: !confirmed });
+    } else if (!owner.userId && !owner.cleanupPending && !owner.unverified) return false;
+  } catch (error) {
+    suspendLocalData();
+    if (requireDurable) throw error; // don't overwrite the historical credential on a failed migration
+    return true;
+  }
+  suspendLocalData();
+  return true;
+}
+
 // Called only for a fresh, matching session GET, BEFORE candidate confirmation
 // is broadcast. Product projection remains hidden until AUTHENTICATED.
 export function prepareLocalData(userId, { login, replace }) {
   const base = getApiBase();
   const previous = localDataOwner();
-  if (previous?.userId === userId && previous.base === base) {
+  if (previous?.unverified || (!previous?.cleanupPending && previous?.userId === userId && !previous.base)) {
+    throw Object.assign(new Error('Legacy account endpoint not proven'), { code: 'LOCAL_DATA_ORIGIN_UNKNOWN' });
+  }
+  if (!previous?.cleanupPending && previous?.userId === userId && previous.base === base) {
     return { sameOwner: true, changed: false };
   }
   const changed = !!previous?.userId;
@@ -34,7 +84,7 @@ export function prepareLocalData(userId, { login, replace }) {
 export function resumeLocalData(userId) {
   const owner = localDataOwner();
   const token = getSessionToken();
-  if (!token || getAuthUserId() !== userId || owner?.base !== getApiBase() || owner.userId !== userId) return false;
+  if (!token || getAuthUserId() !== userId || owner?.base !== getApiBase() || owner.userId !== userId || owner.cleanupPending) return false;
   if (dataHidden || (admittedOwner && admittedOwner.generation !== owner.generation)) cache = null;
   admittedOwner = { ...owner, token }; // memory-only admission, never written back
   dataHidden = false;
@@ -42,7 +92,7 @@ export function resumeLocalData(userId) {
 }
 
 export function retireLocalData() {
-  if (localDataOwner()?.userId) writeDataOwner({ base: '', userId: null });
+  if (localDataOwner()) writeDataOwner({ base: '', userId: null });
   admittedOwner = null;
   dataHidden = false;
 }
@@ -74,7 +124,7 @@ export function readNameDraft(userId) {
     const owner = localDataOwner();
     if (saved && !draftMatchesOwner(saved, owner)) { discardRetiredNameDraft(); return null; }
     if (localDataAvailable() && currentSessionName() && admittedOwner?.generation === owner?.generation
-        && userId === getAuthUserId() && saved?.userId === userId && saved.base === getApiBase()
+        && userId === getAuthUserId() && saved?.userId === userId && storedBackendAddress(saved.base) === getApiBase()
         && typeof saved.firstName === 'string' && typeof saved.lastName === 'string') {
       if (!saved.generation) keepNameDraft(userId, saved); // attach an eligible legacy draft to this tenure
       return { firstName: saved.firstName, lastName: saved.lastName };
@@ -85,7 +135,7 @@ export function readNameDraft(userId) {
 
 function draftMatchesOwner(saved, owner) {
   if (!owner) return !saved.generation;
-  return owner.userId === saved.userId && owner.base === saved.base
+  return !owner.cleanupPending && owner.userId === saved.userId && owner.base === storedBackendAddress(saved.base)
     && (owner.generation === saved.generation || (owner.legacyDraft && !saved.generation));
 }
 
@@ -112,12 +162,15 @@ export function keepNameDraft(userId, { firstName, lastName }) {
 }
 
 export function clearNameDraft({ exceptUserId } = {}) {
-  const keep = saved => exceptUserId && saved?.userId === exceptUserId && saved.base === getApiBase()
+  const keep = saved => exceptUserId && saved?.userId === exceptUserId && storedBackendAddress(saved.base) === getApiBase()
     && draftMatchesOwner(saved, localDataOwner());
   try {
     if (!keep(memoryNameDraft)) memoryNameDraft = null;
-    if (!exceptUserId || !keep(JSON.parse(sessionStorage.getItem(NAME_DRAFT_KEY)))) sessionStorage.removeItem(NAME_DRAFT_KEY);
-  } catch { /* Unreadable records cannot be displayed. */ }
+    if (typeof sessionStorage === 'undefined') return true;
+    if (exceptUserId && keep(JSON.parse(sessionStorage.getItem(NAME_DRAFT_KEY)))) return true;
+    sessionStorage.removeItem(NAME_DRAFT_KEY);
+    return sessionStorage.getItem(NAME_DRAFT_KEY) === null;
+  } catch { return false; }
 }
 
 // Driver document readiness model (BD-PROFILE-DOCS-01 / BD-DRIVER-DOCS-01).
@@ -466,14 +519,34 @@ export function localDataAvailable() {
   if (dataHidden) return false;
   try {
     const owner = localDataOwner();
-    if (owner?.userId || admittedOwner) {
+    if (!owner && !admittedOwner && hideRetainedLocalData()) return false;
+    if (owner?.cleanupPending || owner?.unverified) suspendLocalData();
+    else if (owner?.userId || admittedOwner) {
       if (owner?.generation !== admittedOwner?.generation || owner?.base !== getApiBase()
           || admittedOwner?.token !== getSessionToken()) suspendLocalData();
     }
   } catch {
-    if (admittedOwner || isBackendEnabled()) suspendLocalData();
+    suspendLocalData();
   }
   return !dataHidden;
+}
+
+// Capture the tenure *before* dispatch. Reading only the current owner on
+// completion would authorize a late result to mutate a successor's slot.
+export function captureAccountEffect() {
+  if (!localDataAvailable()) return () => false;
+  const base = getApiBase();
+  const owner = localDataOwner();
+  const token = getSessionToken();
+  const version = getAuthOwnerVersion();
+  const userId = getAuthUserId();
+  if (base && (!admittedOwner || !token || !userId)) return () => false;
+  return () => {
+    try {
+      return localDataAvailable() && base === getApiBase() && owner?.generation === localDataOwner()?.generation
+        && token === getSessionToken() && version === getAuthOwnerVersion() && userId === getAuthUserId();
+    } catch { return false; }
+  };
 }
 
 export const user = {

@@ -88,7 +88,26 @@ are governed by
 
 ## Own profile name (#1262)
 
+### Client ownership at upgrade and logout (R3)
+
+The Backend remains the authority for identity, profile and orders. A bearer
+may travel only to the Backend address (including its path) recorded when it
+was minted. A pre-binding bearer is **not** tried against the current
+configuration, even when a local user ID matches. Use fresh sign-in instead.
+The client does not follow API redirects or reuse HTTP-cached session reads.
+
+| Transition | Local effects |
+|---|---|
+| UNBOUND/UNVERIFIED → HIDDEN_PENDING_REAUTH | Quarantine a completed pre-R2 account before a wizard write or replacement credential. The last confirmed credential's subject and its matching prior tab draft can attribute the *data* to an endpoint; neither authorizes a request. A 401 or missing endpoint binding does not erase the slot. |
+| SAME_OWNER_RESTORE → VERIFIED_OWNER | Fresh authenticated session GET must match the candidate and the retained endpoint and subject. Only then expose the profile, favorites, garage/documents and drafts; project the server name. Missing historical endpoint evidence is not a match: keep ambiguous data hidden rather than silently disclosing or destroying it. |
+| OTHER_OWNER_ISOLATE | Only after fresh confirmation, verify removal of the preceding owner's data before relabelling the slot. Credential rotation alone is not a logout. |
+| Pending order/publication | Capture Backend, credential, owner and slot generation at dispatch. A superseded response cannot write an order mirror, clear a successor draft, or report success for its screen. This does not undo a write already accepted by the server. |
+| CLEANUP_PENDING → VERIFIED_CLEARED | After confirmed logout, fence the slot, remove the owned credential, verify local stores, tab name draft and reset profile before retiring the generation. A partial failure stays hidden, including in backend-OFF mode; retry local cleanup without reviving or re-revoking a session. |
+| Worker activation | Only public app assets belong in Cache Storage. Session/profile and all API paths, including same-origin prefixed paths, bypass worker cache. Activation does not clear Web Storage. |
+
 ### Client data ownership and reauthentication (R2)
+
+The R3 rules above supersede the original upgrade and explicit-logout cases below.
 
 R1 detached a rejected credential correctly, but used the resulting missing
 credential ID as evidence that the disk belonged to a different person. It

@@ -136,11 +136,11 @@ function clearTripDemoMode() {
 // underlying clearXxx() helper is independently fail-soft (try/catch on
 // localStorage access); a confirmed replacement verifies the result before
 // admitting another owner to the shared slot.
-export function clearUserScopedStorage({ expectedAuth } = {}) {
+export function clearUserScopedStorage({ expectedAuth, verifyLogout = false } = {}) {
   // Credential removal is the gate for the whole detach boundary. If the
   // bearer cannot be proven gone, preserve the rest of the account cache and
   // let the caller stay fail-closed instead of pretending logout succeeded.
-  const authClear = clearAuth({ expected: expectedAuth });
+  const authClear = clearAuth({ expected: expectedAuth, verifyLogout });
   if (authClear === false) return false;
   // A replacement tab owns the origin-wide actor. Preserve all of its shared
   // account-scoped caches instead of letting this stale tab wipe them.

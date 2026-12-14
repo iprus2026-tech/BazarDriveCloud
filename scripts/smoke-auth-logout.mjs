@@ -58,6 +58,7 @@ function fixture(options = {}) {
 }
 
 async function realCase(name) {
+  globalThis.__BD_API_BASE__ = 'https://api.invalid';
   globalThis.localStorage = storage();
   globalThis.sessionStorage = storage();
   let hash = '#/profile';
@@ -68,7 +69,7 @@ async function realCase(name) {
   const { user } = await import('../public/src/state.js');
   const { performLocalLogout, setLocalLogoutObserver } = await import('../public/src/mock_auth.js');
   const { createAuthSessionBootstrap } = await import('../public/src/auth_session_bootstrap.js');
-  assert.equal(auth.setAuth({ token: 'A', userId: 'user-A' }), true);
+  assert.equal(auth.setAuth({ base: globalThis.__BD_API_BASE__, token: 'A', userId: 'user-A' }), true);
   assert.equal(auth.commitAuthCandidate(auth.getAuthOwnerVersion()), true);
   user.set({ role: 'passenger', onboarded: true, firstName: 'A' });
   localStorage.setItem('bazardrive.ride_history.v1', '[{"secret":"A"}]');
@@ -101,7 +102,7 @@ async function realCase(name) {
   assert.equal(controller.getSnapshot().state, 'AUTHENTICATED');
   if (name === 'same-tab') {
     controller.beginLogin();
-    assert.equal(auth.setAuth({ token: 'B', userId: 'user-B' }), true);
+    assert.equal(auth.setAuth({ base: globalThis.__BD_API_BASE__, token: 'B', userId: 'user-B' }), true);
     auth.commitAuthCandidate(auth.getAuthOwnerVersion());
   } else if (name === 'foreign' || name === 'foreign-same-user') {
     localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'B',
@@ -150,7 +151,8 @@ async function realCase(name) {
     assert.equal(posts, 1);
     assert.equal(auth.getAuthToken(), null, 'cleanup ownership grants no bearer authority');
     assert.equal(localStorage.getItem('bazardrive.ride_history.v1'), '[{"secret":"A"}]');
-    assert.equal(user.get().firstName, 'A');
+    assert.equal(JSON.parse(localStorage.getItem('bazardrive.user.v1')).firstName, 'A');
+    assert.equal(user.get().firstName, null, 'revoked account is hidden, not destroyed');
     assert.equal(controller.getSnapshot().state, 'SESSION_UNKNOWN');
     assert.equal((await controller.reconcile()).state, 'SESSION_UNKNOWN');
     assert.equal(hash, '#/profile');
@@ -178,7 +180,8 @@ async function realCase(name) {
       assert.equal((await coordinator.logout()).code, 'AUTH_STALE');
       assert.equal(posts, 1);
       assert.equal(localStorage.getItem('bazardrive.ride_history.v1'), '[{"secret":"A"}]');
-      assert.equal(user.get().firstName, 'A');
+      assert.equal(JSON.parse(localStorage.getItem('bazardrive.user.v1')).firstName, 'A');
+      assert.equal(user.get().firstName, null);
       assert.equal(controller.getSnapshot().state, 'SESSION_UNKNOWN');
       assert.equal(hash, '#/profile');
       return;
@@ -187,7 +190,7 @@ async function realCase(name) {
       const sameTab = name.endsWith('-same-tab');
       if (sameTab) {
         controller.beginLogin();
-        assert.equal(auth.setAuth({ token: 'B', userId: 'user-B' }), true);
+        assert.equal(auth.setAuth({ base: globalThis.__BD_API_BASE__, token: 'B', userId: 'user-B' }), true);
         assert.equal(auth.commitAuthCandidate(auth.getAuthOwnerVersion()), true);
       } else {
         localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: 'B',
@@ -195,12 +198,13 @@ async function realCase(name) {
           ownerVersion: crypto.randomUUID() }));
       }
       localStorage.setItem('bazardrive.ride_history.v1', '[{"secret":"B"}]');
-      user.set({ firstName: 'B' });
+      localStorage.setItem('bazardrive.user.v1', JSON.stringify({ firstName: 'B' }));
       const replacement = read(auth.AUTH_STORAGE_KEY);
       assert.equal((await coordinator.logout()).code, 'AUTH_STALE');
       assert.equal(read(auth.AUTH_STORAGE_KEY), replacement, 'A retry must not erase B');
       assert.equal(localStorage.getItem('bazardrive.ride_history.v1'), '[{"secret":"B"}]');
-      assert.equal(user.get().firstName, 'B');
+      assert.equal(JSON.parse(localStorage.getItem('bazardrive.user.v1')).firstName, 'B');
+      assert.equal(user.get().firstName, null, 'no GET has admitted B in this tab');
       assert.notEqual(controller.getSnapshot().state, 'ANONYMOUS');
       assert.equal(hash, '#/profile');
     } else {

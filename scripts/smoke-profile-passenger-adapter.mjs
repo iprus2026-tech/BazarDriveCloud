@@ -127,9 +127,9 @@ await check('late history result cannot paint after router invalidation',async()
 });
 await check('late history result cannot paint after an account change',async()=>{
   let finish;globalThis.fetch=()=>new Promise(r=>{finish=r;});
-  store.set('bazardrive.auth.v1', JSON.stringify({userId:'history-a', token:'history-session-a'}));
+  store.set('bazardrive.auth.v1', JSON.stringify({base:'https://fixture.invalid', userId:'history-a', token:'history-session-a'}));
   profile({isCurrent:()=>true});await tick();const before=paints.length;
-  store.set('bazardrive.auth.v1', JSON.stringify({userId:'history-b', token:'history-session-b'}));
+  store.set('bazardrive.auth.v1', JSON.stringify({base:'https://fixture.invalid', userId:'history-b', token:'history-session-b'}));
   finish(ok({items:[{tripId:'private',role:'passenger'}]}));await tick();
   assert.equal(paints.length,before);
   store.delete('bazardrive.auth.v1');

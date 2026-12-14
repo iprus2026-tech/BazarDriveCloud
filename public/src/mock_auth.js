@@ -17,6 +17,7 @@
 // user id to scope keys under.
 
 import { user, clearNameDraft, retireLocalData, suspendLocalData } from './state.js';
+import { localDataOwner, removePendingLogoutCredential } from './auth_token.js';
 import { clearUserScopedStorage, clearUserScopedCachesPreservingAuth, verifyClearedAccountStores,
   AUTH_CLEAR_FOREIGN } from './storage_boundary.js';
 export { AUTH_CLEAR_FOREIGN };
@@ -38,9 +39,13 @@ export function setLocalLogoutObserver(observer) {
 // BD-TG-MINIAPP-01 M1 — likewise the tab's raw Telegram initData, so a logout never
 // leads to a silent re-sign-in in the same tab (the launch environment stays).
 export function resetLocalSession({ allowForeignDetach = false,
-  clearAccountStateOnForeignDetach = false, expectedAuth, nextUserId } = {}) {
-  const cleared = clearUserScopedStorage({ expectedAuth });
-  if (cleared === false) return false;
+  clearAccountStateOnForeignDetach = false, expectedAuth, nextUserId, verifyLogout = !!expectedAuth } = {}) {
+  const cleared = clearUserScopedStorage({ expectedAuth, verifyLogout });
+  if (cleared === false) {
+    if (verifyLogout) suspendLocalData();
+    return false;
+  }
+  if (cleared !== AUTH_CLEAR_FOREIGN && verifyLogout) return finishLocalLogout();
   if (cleared !== AUTH_CLEAR_FOREIGN || (allowForeignDetach && clearAccountStateOnForeignDetach)) retireLocalData();
   clearNameDraft({ exceptUserId: nextUserId });
   clearSmokeRole();
@@ -57,19 +62,46 @@ export function resetLocalSession({ allowForeignDetach = false,
   return true;
 }
 
+function verifyAccountReset() {
+  const draftCleared = clearNameDraft();
+  const roleCleared = clearSmokeRole();
+  const launchCleared = clearTelegramInitData();
+  verifyClearedAccountStores();
+  if (!draftCleared || !roleCleared || !launchCleared || !user.reset({ verify: true })) {
+    suspendLocalData();
+    throw new Error('Previous local account has not been cleared');
+  }
+}
+
+function finishLocalLogout() {
+  try {
+    verifyAccountReset();
+    retireLocalData();
+    return true;
+  } catch {
+    suspendLocalData();
+    return false;
+  }
+}
+
+export function recoverLocalLogout() {
+  const slot = localDataOwner();
+  if (!slot?.cleanupPending) return true;
+  suspendLocalData();
+  const removed = removePendingLogoutCredential(slot);
+  // Only a fresh GET may admit that replacement; never clear it on this lease.
+  if (removed === AUTH_CLEAR_FOREIGN) return true;
+  if (!removed) return false;
+  clearUserScopedCachesPreservingAuth();
+  return finishLocalLogout();
+}
+
 // A fresh server read proved that a different account now owns the slot.
 // Clear the old local data, NOT the credential just verified by the backend.
 export function replaceLocalAccountData() {
   suspendLocalData();
   clearUserScopedCachesPreservingAuth();
-  verifyClearedAccountStores();
-  clearNameDraft();
-  clearSmokeRole();
-  clearTelegramInitData();
-  if (!user.reset({ verify: true })) {
-    suspendLocalData();
-    throw new Error('Previous local profile has not been cleared');
-  }
+  verifyAccountReset();
 }
 
 // Full mock logout: clears local user-scoped state and navigates to the
@@ -78,7 +110,7 @@ export function replaceLocalAccountData() {
 export function performLocalLogout({ expectedAuth, isCurrent = () => true,
   navigate = () => true } = {}) {
   if (!isCurrent()) return false;
-  if (!resetLocalSession({ allowForeignDetach: true, expectedAuth })) return false;
+  if (!resetLocalSession({ allowForeignDetach: true, expectedAuth, verifyLogout: true })) return false;
   const shouldNavigate = navigate();
   if (localLogoutObserver && localLogoutObserver() === false) return false;
   if (shouldNavigate) go('/welcome');

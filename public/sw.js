@@ -271,7 +271,7 @@
 // v437 (BD-MAP-MAPLIBRE-M2, BD-DOCS-053): precache map_renderer.js + maplibre_config.js + maplibre_loader.js; refresh screens/map.js + styles/cloud.css — provider-neutral map seam (MapLibre when a style is configured, else Mapbox). The vendored maplibre-gl bundle is NOT precached.
 // v438 (BD-WELCOME-INTEGRATION-01C): refresh precached styles/cloud.css for Welcome visual fixes.
 // v439 (BD-WELCOME-NOTIFICATION-PREFERENCE-01, BD-WELCOME-TIMER-OWNERSHIP-01 R3): refresh precached src/screens/welcome.js for preference deferral and navigation ownership.
-const VERSION    = 'v443';
+const VERSION    = 'v444';
 const CACHE_NAME = `bazardrive-${VERSION}`;
 
 const PRECACHE = [
@@ -399,10 +399,20 @@ const PRECACHE = [
   './assets/icon-512.png',
 ];
 
+const publicAssets = new Set(PRECACHE.map(path => new URL(path, self.location.href).href));
+const privateResponse = response => /(?:^|,)\s*(?:private|no-store)\b/i.test(response.headers.get('cache-control') || '');
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE))
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await Promise.all([...publicAssets].map(async url => {
+      const request = new Request(url, { credentials: 'omit', cache: 'reload', redirect: 'error' });
+      const response = await fetch(request);
+      if (!response.ok) throw new Error('Public app asset unavailable');
+      if (privateResponse(response)) await cache.delete(request);
+      else await cache.put(request, response);
+    }));
+  })());
 });
 
 self.addEventListener('message', (event) => {
@@ -428,20 +438,21 @@ self.addEventListener('fetch', (event) => {
   // stale from the bazardrive-vNNN cache (which would hide cross-device order/ride changes).
   // Cross-origin API calls already pass through via the origin check above; this covers the
   // same-origin case (the only origin the page CSP allows today).
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.pathname.includes('/api/') || event.request.headers.has('authorization')) return;
   if (url.pathname.includes('/prototypes/')) return;
-
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request)
-        .then((res) => {
-          if (!res || res.status !== 200 || res.type !== 'basic') return res;
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
-          return res;
-        })
-        .catch(() => caches.match('./index.html'));
-    })
-  );
+  const asset = publicAssets.has(url.href);
+  if (!asset && event.request.mode !== 'navigate') return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = asset && await cache.match(event.request);
+    if (cached && !privateResponse(cached)) return cached;
+    try { return await fetch(event.request); }
+    catch (error) {
+      if (event.request.mode === 'navigate') {
+        const shell = await cache.match('./index.html');
+        if (shell && !privateResponse(shell)) return shell;
+      }
+      throw error;
+    }
+  })());
 });
