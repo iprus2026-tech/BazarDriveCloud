@@ -88,6 +88,49 @@ are governed by
 
 ## Own profile name (#1262)
 
+### Client data ownership and reauthentication (R2)
+
+R1 detached a rejected credential correctly, but used the resulting missing
+credential ID as evidence that the disk belonged to a different person. It
+reset the account before the confirming GET, ignored a 401 after editor disposal,
+and compared delayed logout events only with the latest credential.
+
+The backend identity is the configured API base (including its path, without
+trailing slashes). A **confirmed owner** is that base plus the user ID from a
+fresh, matching bearer session read. The server owns names, identity, roles
+and verification. The local profile, car/documents, favourites, order and
+publication drafts and other user-scoped stores occupy one origin-wide cache
+slot. Its durable owner stamp contains the non-secret API address, user ID, a
+random data generation and a legacy-draft compatibility flag. No credentials,
+query strings or fragments in the address. This is a label for preserving or
+erasing data, **never admission**.
+
+| Transition | Authority, local contents and name draft |
+|---|---|
+| Current write gets 401, including after navigation | Check the captured backend, bearer, user, session and credential write version. Reject the matching tab session, cancel stale confirmations, hide the profile and block protected routes. Retain the stamped disk contents and that owner's tab draft. Only a still-mounted editor drives its own OTP UI; a different credential/backend is untouched. |
+| OTP pending, denied, failed session GET or reload during recovery | No protected projection; no owner change or disk reset on the strength of a local ID or OTP candidate. Temporary login UI must not overwrite the retained profile. |
+| Fresh GET confirms same backend and owner, same data generation | Restore the existing local profile and stores; project the current server name. A completed profile returns to its editor/profile, not full registration. An incomplete wizard still needs its normal completion. Retrying a name write requires explicit consent. Credential rotation alone is not logout. |
+| Fresh GET confirms another owner/backend | Before product admission or a confirmed-credential broadcast, clear the former owner's user-scoped stores and tab draft, start a new generation and project only the new account. Unowned legacy/demo data retains the existing clean-first-login boundary. |
+| Confirmed explicit owned logout/full reset | End the data generation, clear account stores and the local tab draft. A stale/foreign tab may detach itself, not erase the replacement account. Device/global preferences are not account data. |
+| Other tab handles a late or duplicate boundary event | Compare the tab draft's base, owner and generation with **current durable data ownership**, also on draft read. Remove the physical stale sessionStorage key; never remove a matching post-login draft just because an old event arrived. No OTP, phone, bearer or session secret in the owner/generation record. |
+| Worker activation | Only versioned Cache Storage is replaced. Web Storage belongs to the account lifecycle, not the worker. On upgrade, establish a legacy profile's binding only after checking its session; do not infer server name from a cache. |
+
+These are application/UI isolation boundaries, not encryption against scripts
+already executing with same-origin storage access. No server API or schema change.
+Closing a tab discards its sessionStorage draft; reload alone does not. A
+confirmed, pre-R2 profile can attach its matching legacy draft on first upgrade.
+After a boundary, a draft without the current generation cannot be restored.
+Backend OFF remains a local demo for an unbound slot; it cannot open a retained
+server account as a demo profile when its backend is unavailable.
+
+Rollback is client-only and requires a separately approved release: keep local
+data and its ownership fence, use a forward SW cache version, and recheck
+session recovery before reopening the flow. R1 alone lacks the generation and
+same-owner recovery guarantees. Do not repair a rollback by wiping Web Storage
+or changing the database.
+
+### Wire contract
+
 Passenger and Driver share one name per account, not per role, device, phone input or
 session. The existing `users.first_name`, `last_name` and `display_name` columns are
 nullable text. No insert, migration or backfill is needed. OTP proves identity; it

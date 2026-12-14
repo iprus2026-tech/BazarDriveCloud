@@ -194,7 +194,8 @@ const profileSrc = read('../public/src/screens/profile.js');
 await check('01C-2: profile backend-ON switches through the injected server capability; OFF keeps smokeRole', async () => {
   // #1140: the switch also forwards { landing } (the driver's «Перейти в режим пассажира» → /feed).
   assert.match(app, /switchRole: \(role, options\) => switchProfileRole\(context, role, options\)/);
-  assert.match(app, /if \(profileSwitchOwner\?\.isCurrent\(\)\) return;/, 'the listener leaves the switching profile mounted');
+  assert.match(app, /if \(profileSwitchOwner\?\.isCurrent\(\) && getSessionToken\(\)\) return;/,
+    'the listener leaves the switching profile mounted only while its credential is available');
   assert.match(app, /clearSmokeRole\(\);\s*user\.set\(\{ role \}\);/, 'the local role changes only after the confirmed read');
   assert.match(profileSrc, /export default function profile\(renderContext, \{ logout = performLocalLogout, switchRole = null(?:, syncRole = null)? \} = \{\}\)/);
   assert.match(profileSrc, /if \(model\.backend\) \{\s*wireServerRoleSwitch\(root, root\.querySelector\('#pfp-role-switch'\)/);

@@ -1,8 +1,10 @@
-// Run with Node 22: node tests/browser/profile-name.mjs <path-to-Chrome-or-Edge>
+// Run in a checkout containing the pinned R1 commit with Node 22:
+// node tests/browser/profile-name.mjs <path-to-Chrome-or-Edge>
+// Append --r1 to run the delayed-logout regression against the previous build.
 // Real PWA, browser autofill without an input event, real cross-tab storage events
 // and Service Worker. The loopback server below owns ONLY in-memory test accounts.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
@@ -15,6 +17,17 @@ const browser = process.argv[2];
 if (!browser) throw Error('Pass the executable path of a local Chrome or Edge.');
 await realpath(browser); // fail before creating a server/profile on a missing executable
 const publicRoot = fileURLToPath(new URL('../../public/', import.meta.url));
+const repoRoot = path.dirname(path.resolve(publicRoot));
+const r1 = '7e384f26a1ea18121cca8f85ce0077a2371b527c';
+const baselineOnly = process.argv[3] === '--r1';
+let servePrevious = true;
+// Serve the pinned build without switching or creating a checkout. Only
+// differing public assets need to be read from Git; unchanged assets are identical.
+const previousAssets = new Map();
+for (const name of execFileSync('git', ['diff', '--name-only', '--no-renames', r1, '--', 'public/'],
+  { cwd: repoRoot, encoding: 'utf8' }).trim().split(/\r?\n/).filter(Boolean)) {
+  previousAssets.set(path.resolve(repoRoot, name), execFileSync('git', ['show', r1 + ':' + name], { cwd: repoRoot }));
+}
 const draftKey = 'bazardrive.profile_name_draft.v1';
 const roles = ['passenger', 'driver'];
 const accounts = roles.map((role, i) => ({
@@ -71,7 +84,7 @@ const server = createServer(async (req, res) => {
     }
     const file = path.resolve(publicRoot, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
     if (!file.startsWith(publicRoot)) { res.writeHead(404).end(); return; }
-    let contents = await readFile(file);
+    let contents = servePrevious && previousAssets.has(file) ? previousAssets.get(file) : await readFile(file);
     if (file === path.join(publicRoot, 'index.html')) {
       contents = contents.toString().replace('<head>', '<head><meta name="bd-api-base" content="' + origin + '">');
     }
@@ -116,19 +129,21 @@ async function connect(profile) {
   return { send, socket };
 }
 
-async function newTab(send, hash) {
-  const target = await send('Target.createTarget', { url: 'about:blank' });
+async function newTab(send, hash, browserContextId) {
+  const target = await send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await send('Target.attachToTarget', { ...target, flatten: true });
   const evaluate = async expression => {
     const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
     if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description || 'Browser evaluation failed');
     return result.result.value;
   };
+  await send('Page.enable', {}, sessionId);
   await send('Page.navigate', { url: origin + '/#' + hash }, sessionId);
   const element = selector => 'document.querySelector(' + JSON.stringify(selector) + ')';
   const visible = selector => until(() => evaluate('!!' + element(selector) + '?.getClientRects().length'), selector);
   return {
     evaluate, visible,
+    lifecycle: state => send('Page.setWebLifecycleState', { state }, sessionId),
     async click(selector) {
       await visible(selector);
       await until(() => evaluate('!' + element(selector) + '.disabled'), 'enabled ' + selector);
@@ -152,16 +167,16 @@ async function newTab(send, hash) {
   };
 }
 
-async function signIn(tab, role) {
+async function signIn(tab, role, landing = '#ob-firstname') {
   const account = accounts.find(row => row.role === role);
   await tab.type('#ob-phone-input', account.phone.slice(-10)); await tab.click('#ob-next');
   await tab.type('#ob-otp-input', '1234');
-  await tab.visible('#ob-firstname');
+  await tab.visible(landing);
 }
 
-async function chooseRole(tab, role) {
+async function chooseRole(tab, role, landing) {
   await tab.click('.ob-role-card[data-role="' + role + '"]'); await tab.click('#ob-next');
-  await signIn(tab, role);
+  await signIn(tab, role, landing);
 }
 
 async function exercise(send) {
@@ -183,11 +198,33 @@ async function exercise(send) {
   await a.hash('/onboarding?step=phone'); await signInVerifyOnly(a);
   await until(() => receiving.evaluate('!document.querySelector("#ob-firstname")'), 'old tab detached from rotated session');
   assert.equal(await receiving.draft(), draft);
-  await a.click('#pfp-logout'); await a.click('#pfp-logout'); // explicit confirmation
-  await until(async () => (await receiving.draft()) === null, 'physical deletion after external logout');
-  console.log('PASS two tabs: same-owner OTP rotation retains draft; confirmed logout removes the actual key');
+  // Freeze the real receiving document. No events or credentials are copied.
+  await receiving.lifecycle('frozen');
+  await a.click('#pfp-logout');
+  await until(async () => (await a.text('#pfp-logout')).includes('Подтвердить выход'), 'first logout click confirmed');
+  await a.click('#pfp-logout');
+  try { await a.visible('#ob-login'); } catch (error) {
+    const state = await a.evaluate(`({route:location.hash, boot:document.querySelector('[data-auth-boot-state]')?.dataset.authBootState,
+      logout:document.querySelector('#pfp-logout .pfp-menu-title')?.textContent,
+      credentialPresent:!!localStorage.getItem('bazardrive.auth.v1')})`);
+    throw Error(error.message + ': ' + JSON.stringify(state));
+  }
+  await a.click('#ob-login'); await chooseRole(a, 'passenger');
+  await a.click('#ob-skip'); await a.click('#ob-finish'); await a.hash('/profile'); await a.visible('#pfp-edit-name');
+  const delayedLogout = "window.dispatchEvent(new StorageEvent('storage',{key:'bazardrive.auth.v1',newValue:null,storageArea:localStorage}))";
+  await receiving.lifecycle('active');
+  await receiving.evaluate(delayedLogout);
+  await until(async () => (await receiving.draft()) === null, 'T11/T13: delayed logout expires old generation');
+  await receiving.hash('/onboarding'); await chooseRole(receiving, 'passenger', '#pfp-edit-name');
+  await receiving.click('#pfp-edit-name');
+  await receiving.type('#ob-firstname', 'Новый черновик');
+  const freshDraft = await receiving.draft(); assert.ok(freshDraft);
+  assert.notEqual(JSON.parse(freshDraft).generation, JSON.parse(draft).generation);
+  await receiving.evaluate(delayedLogout); await receiving.evaluate(delayedLogout);
+  assert.equal(await receiving.draft(), freshDraft, 'T14/T15: delayed/duplicate removal preserves new generation');
+  console.log('PASS R2-T11..T15: delayed logout, same-owner OTP, old/new generation and duplicate delivery');
 
-  await a.visible('#ob-login'); await a.click('#ob-login'); await chooseRole(a, 'driver');
+  await a.hash('/onboarding'); await chooseRole(a, 'driver');
   assert.equal(await a.value('#ob-firstname'), ''); // no passenger draft or legacy display label
   await a.type('#ob-firstname', 'Алексей', false); await a.type('#ob-lastname', 'Тест', false);
   await a.click('#ob-next'); assert.equal(writes.length, 0);
@@ -217,9 +254,57 @@ async function exercise(send) {
   assert.equal(writes.length, 3);
   console.log('PASS two tabs: Driver -> Passenger account switch removes the old draft without uploading it');
 
-  await until(() => a.evaluate("caches.keys().then(keys=>keys.includes('bazardrive-v442'))"), 'v442 cache');
-  assert.ok(await a.evaluate("caches.open('bazardrive-v442').then(c=>c.keys()).then(rs=>rs.some(r=>r.url.endsWith('/src/screens/onboarding.js')) && !rs.some(r=>new URL(r.url).pathname.startsWith('/api/')))"));
-  console.log('PASS Service Worker v442 precaches the editor, not API replies');
+  await until(() => a.evaluate("caches.keys().then(keys=>keys.includes('bazardrive-v443'))"), 'v443 cache');
+  assert.ok(await a.evaluate("caches.open('bazardrive-v443').then(c=>c.keys()).then(rs=>rs.some(r=>r.url.endsWith('/src/screens/onboarding.js')) && !rs.some(r=>new URL(r.url).pathname.startsWith('/api/')))"));
+  console.log('PASS Service Worker v443 precaches the editor, not API replies');
+}
+
+async function installedUpgrade(send) {
+  const { browserContextId } = await send('Target.createBrowserContext');
+  try {
+    const tab = await newTab(send, '/welcome', browserContextId);
+    await tab.click('#ob-login'); await chooseRole(tab, 'driver');
+    await tab.click('#ob-skip'); await tab.visible('#ob-make'); await tab.click('#ob-next');
+    await tab.click('#ob-skip'); await tab.click('#ob-finish'); await tab.click('#pf2-edit-name');
+    await tab.type('#ob-firstname', 'Черновик до обновления');
+    const storedData = `['bazardrive.favorite_routes.v1','bazardrive.draft.v2','bazardrive.order_form.v1','bazardrive.user.v1']
+      .map(k=>localStorage.getItem(k))`;
+    await tab.evaluate(`(async()=>{
+      const {user,appendGarageVehicle}=await import('/src/state.js');
+      appendGarageVehicle({model:'Fixture SW',plate:'TEST'},{makeActive:true});
+      user.set({vehicleModel:'Fixture SW',driverDocuments:{driverLicense:{status:'uploaded'}}});
+      localStorage.setItem('bazardrive.favorite_routes.v1',JSON.stringify([{id:'fav',pickup:'А',dropoff:'Б'}]));
+      localStorage.setItem('bazardrive.draft.v2',JSON.stringify({role:'driver',type:'trip',comment:'trip-A'}));
+      localStorage.setItem('bazardrive.order_form.v1',JSON.stringify({mode:'now',comment:'order-A'}));
+    })()`);
+    const saved = await tab.evaluate(storedData);
+    await until(() => tab.evaluate("!!navigator.serviceWorker.controller && caches.has('bazardrive-v442')"), 'installed R1 controller');
+    servePrevious = false;
+    await tab.evaluate("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
+    await tab.click('#sw-update-btn');
+    await until(async () => {
+      try { return await tab.evaluate("performance.getEntriesByType('navigation')[0]?.type==='reload' && caches.has('bazardrive-v443')"); }
+      catch { return false; } // navigation replaces the old browser execution context
+    }, 'updated controller and page reload');
+    assert.equal(await tab.value('#ob-firstname'), 'Черновик до обновления');
+    assert.ok(JSON.parse(await tab.draft()).generation, 'confirmed legacy draft acquired its data generation');
+    assert.deepEqual(await tab.evaluate(storedData), saved);
+    assert.equal(await tab.evaluate("caches.has('bazardrive-v442')"), false);
+    assert.equal(writes.length, 0);
+    nextWrite = 'expire';
+    await tab.click('#ob-next'); await tab.visible('#ob-phone-input');
+    assert.deepEqual(await tab.evaluate(storedData), saved);
+    assert.equal(await tab.evaluate(`(async()=>{
+      const {user,readNameDraft}=await import('/src/state.js');
+      const {loadFavoriteRoutes}=await import('/src/favorite_routes.js');
+      return !user.get().onboarded && !user.get().vehicleModel && !loadFavoriteRoutes().length && !readNameDraft('driver');
+    })()`), true, 'T21: preserved on disk, hidden in the application');
+    await signIn(tab, 'driver');
+    assert.equal(await tab.value('#ob-firstname'), 'Черновик до обновления');
+    await tab.click('#ob-skip'); await tab.visible('#pf2-edit-name');
+    assert.deepEqual(await tab.evaluate(storedData), saved);
+    console.log('PASS R2-T01..05/T22: installed R1 -> R2 activation/reload, then 401/same-owner OTP; completed Driver profile and populated data preserved');
+  } finally { await send('Target.disposeBrowserContext', { browserContextId }); }
 }
 
 async function signInVerifyOnly(tab) {
@@ -245,6 +330,10 @@ try {
   await started;
   connection = await connect(profile);
   const { product } = await connection.send('Browser.getVersion'); console.log(product);
+  if (!baselineOnly) {
+    await installedUpgrade(connection.send);
+    writes.length = 0;
+  }
   await exercise(connection.send);
 } finally {
   if (connection) {

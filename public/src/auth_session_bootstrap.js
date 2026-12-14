@@ -1,6 +1,6 @@
 // Boot identity, verified-login handoff and detach leases. Transport stays external.
-import { getApiBase, isBackendEnabled } from './api_config.js';
-import { getAuthToken, getAuthUserId, getAuthPhone, setAuth, clearAuth, pinAuthTabUser,
+import { getApiBase, getSessionToken, isBackendEnabled } from './api_config.js';
+import { getAuthUserId, getAuthPhone, setAuth, clearAuth, pinAuthTabUser,
   detachRejectedAuth, isAuthTabRejected, getAuthOwnerVersion, isAuthCandidate, commitAuthCandidate,
   adoptConfirmedAuth,
   AUTH_CLEAR_FOREIGN } from './auth_token.js';
@@ -22,7 +22,7 @@ function confirmedUser(payload) {
 
 export function createAuthSessionBootstrap({
   backendEnabled = isBackendEnabled,
-  readToken = getAuthToken,
+  readToken = getSessionToken,
   readUserId = getAuthUserId,
   readPhone = getAuthPhone,
   writeAuth = setAuth,
@@ -36,6 +36,10 @@ export function createAuthSessionBootstrap({
   requestSession = getSession,
   pinTabUser = pinAuthTabUser,
   onRejectedSession = () => {},
+  suspendRetainedData = () => false,
+  prepareConfirmedData = () => ({}),
+  activateConfirmedData = () => true,
+  dataAvailable = () => true,
   // #1177 — the host's PUT /auth/session/active-role transport for a reload-reconstructed owner
   // (retainAuthenticatedCleanupOwner). Null keeps that owner cleanup-only, as before.
   switchActiveRole = null,
@@ -65,6 +69,11 @@ export function createAuthSessionBootstrap({
       user = null;
       error = { code: 'AUTH_IDENTITY_MISMATCH', retryable: true };
     }
+    if (state === 'AUTHENTICATED') {
+      try {
+        if (!activateConfirmedData(user.userId)) return fail('AUTH_STORAGE_FAILED');
+      } catch { return fail('AUTH_STORAGE_FAILED'); }
+    }
     snapshot = makeSnapshot(state, user, error);
     for (const listener of listeners) listener(snapshot);
   }
@@ -74,8 +83,18 @@ export function createAuthSessionBootstrap({
     return snapshot;
   }
 
+  function getSnapshot() {
+    // A frozen tab may observe a new cache owner/backend before its storage
+    // event runs. A stale snapshot must not admit a protected loader.
+    if (['AUTHENTICATED', 'LOCAL_DEMO_BOOT'].includes(snapshot.state) && !dataAvailable()) {
+      return makeSnapshot('SESSION_UNKNOWN', null, { code: 'AUTH_IDENTITY_MISMATCH', retryable: true });
+    }
+    return snapshot;
+  }
+
   function detachRejectedSession() {
     if (detachAuth() !== true) {
+      suspendRetainedData();
       rejectedDetachPending = true;
       return fail('AUTH_STORAGE_FAILED');
     }
@@ -90,8 +109,8 @@ export function createAuthSessionBootstrap({
 
   // An authenticated operation got a definitive 401. Invalidate only the
   // credential that made it, never a later login or another tab's record.
-  function rejectCurrentSession({ token, userId, sessionId, ownerVersion }) {
-    if (!token || !userId || !sessionId || token !== readToken() || userId !== readUserId()
+  function rejectCurrentSession({ base, token, userId, sessionId, ownerVersion }) {
+    if (base !== getApiBase() || !token || !userId || !sessionId || token !== readToken() || userId !== readUserId()
         || ownerVersion !== readOwnerVersion()
         || (snapshot.user && snapshot.user.sessionId !== sessionId)) return false;
     ++sequence;
@@ -123,7 +142,7 @@ export function createAuthSessionBootstrap({
   // `switchRole(role)` is the host's transport for PUT /auth/session/active-role
   // (BD-AUTH-POLICY-01C-1). Without it a granted-but-inactive role stays unconfirmed, as before.
   function beginLogin({ isCurrent = () => true, resetAccount = () => {}, expectedRole = 'passenger',
-    switchRole = null } = {}) {
+    onAccountReplaced = () => {}, switchRole = null } = {}) {
     logoutStoragePending = false;
     logoutContinuationsBlocked = false;
     const authorityRole = ['passenger', 'driver'].includes(expectedRole) ? expectedRole : null;
@@ -136,7 +155,8 @@ export function createAuthSessionBootstrap({
     // the bearer that an eventual Back/Guest boundary still owns.
     const priorToken = readToken();
     const priorUserId = readUserId();
-    const owns = () => attemptGeneration === loginAttemptSequence && isCurrent();
+    const base = getApiBase();
+    const owns = () => attemptGeneration === loginAttemptSequence && base === getApiBase() && isCurrent();
     return async (payload, phone) => {
       if (!owns() || readToken() !== priorToken || readUserId() !== priorUserId) {
         return { ok: false, code: 'AUTH_STALE', handoffInstalled: false };
@@ -167,11 +187,13 @@ export function createAuthSessionBootstrap({
       if (!verifiedIdentity) {
         return { ok: false, code: 'ROLE_AUTHORITY_REQUIRED', handoffInstalled: false };
       }
-      // Crossing an identity boundary must clear the previous account cache
-      // before B can ever be persisted. Same-account refresh replaces the
-      // record without deleting first, which would emit a transient
-      // logout into other tabs and discard their same-account profiles.
-      if (!priorUserId || priorUserId !== u.userId) {
+      // An unowned legacy/demo slot still needs a clean first login. A
+      // retained owner is different: hide its data, install the candidate,
+      // and decide what to preserve or clear only after the matching GET.
+      // Never emit a transient logout during same-account credential rotation.
+      const needsBoundary = !priorToken || !priorUserId || priorUserId !== u.userId;
+      const deferredBoundary = needsBoundary && suspendRetainedData();
+      if (needsBoundary && !deferredBoundary) {
         const resetOk = resetAccount({
           accountSwitch: Boolean(priorUserId && priorUserId !== u.userId),
           priorUserId,
@@ -183,7 +205,7 @@ export function createAuthSessionBootstrap({
         }
       }
       if (!owns()) return { ok: false, code: 'AUTH_STALE', handoffInstalled: false };
-      if (!writeAuth({ token: payload.token, userId: u.userId, phone })
+      if (!writeAuth({ token: payload.token, userId: u.userId, phone, ...(base && { base }) })
           || readToken() !== payload.token || readUserId() !== u.userId) {
         const rollback = dropAuth();
         if (rollback === false) {
@@ -205,7 +227,7 @@ export function createAuthSessionBootstrap({
       const generation = ++loginSequence;
       handoff = { token: payload.token, userId: u.userId, phone: phone || null,
         ownerVersion: readOwnerVersion(),
-        generation, ownsUI: owns, expectedRole: authorityRole, authority: verifiedAuthority,
+        generation, ownsUI: owns, onAccountReplaced, deferredBoundary, expectedRole: authorityRole, authority: verifiedAuthority,
         roles: Object.freeze(u.roles.slice()),
         switchRole: typeof switchRole === 'function' ? switchRole : null,
         pendingSwitch: switchNeeded ? authorityRole : null };
@@ -249,7 +271,7 @@ export function createAuthSessionBootstrap({
     const result = await reconcile({ uiContinuation: true });
     if (handoff !== expected || !expected.ownsUI()) return { ok: false, code: 'AUTH_STALE' };
     const ok = authorityConfirmed(expected, { requireUI: true });
-    return { ok, user: ok ? result.user : null,
+    return { ok, user: ok ? result.user : null, restoredLocalAccount: ok && !!expected.restoredLocalAccount,
       code: ok ? null : result.error?.code || 'ROLE_AUTHORITY_REQUIRED' };
   }
 
@@ -257,7 +279,7 @@ export function createAuthSessionBootstrap({
     return !logoutContinuationsBlocked && !!expected && expected === handoff && (!requireUI || expected.ownsUI())
       && expected.authority && readToken() === expected.token && readUserId() === expected.userId
       && (expected.ownerVersion || null) === readOwnerVersion()
-      && snapshot.state === 'AUTHENTICATED' && snapshot.user?.userId === expected.userId
+      && getSnapshot().state === 'AUTHENTICATED' && snapshot.user?.userId === expected.userId
       && snapshot.user.activeRole === expected.expectedRole && snapshot.user.phoneVerified === true;
   }
 
@@ -504,6 +526,7 @@ export function createAuthSessionBootstrap({
     active?.cancel();
     active = null;
     if (!backendEnabled()) {
+      if (suspendRetainedData()) return fail('LOCAL_DATA_BACKEND_REQUIRED');
       publish('LOCAL_DEMO_BOOT');
       return snapshot;
     }
@@ -594,11 +617,21 @@ export function createAuthSessionBootstrap({
             fail('ROLE_AUTHORITY_REQUIRED');
           }
         } else if (user) {
-          if (ownerVersion && (user.userId !== userId || (candidate && user.phoneVerified !== true)
-              || !commitCandidate(ownerVersion) || readOwnerVersion() !== ownerVersion
-              || token !== readToken() || userId !== readUserId())) {
+          if (!ownerVersion && !expected && userId && user.userId !== userId) {
+            // Legacy hints are not proof that this server actor owns the old
+            // device profile. Hide, don't delete, and require explicit login.
+            return detachRejectedSession();
+          }
+          if (((ownerVersion || userId) && user.userId !== userId) || (candidate && user.phoneVerified !== true)) {
             return fail('AUTH_IDENTITY_MISMATCH');
           }
+          try {
+            const data = prepareConfirmedData(user.userId, { login: !!expected });
+            if (data.changed && expected?.ownsUI()) expected.onAccountReplaced?.();
+            if (expected?.deferredBoundary && data.sameOwner) expected.restoredLocalAccount = true;
+            if (ownerVersion && (!commitCandidate(ownerVersion) || readOwnerVersion() !== ownerVersion
+                || token !== readToken() || userId !== readUserId())) return fail('AUTH_IDENTITY_MISMATCH');
+          } catch { return fail('AUTH_STORAGE_FAILED'); }
           publish('AUTHENTICATED', user);
         } else publish('SESSION_UNKNOWN', null, { code: 'SESSION_PROTOCOL', retryable: true });
       } else {
@@ -648,7 +681,7 @@ export function createAuthSessionBootstrap({
   }
 
   return Object.freeze({
-    getSnapshot: () => snapshot,
+    getSnapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     reconcile, beginLogin, resumeLogin, roleConfirmed, passengerConfirmed, finishLogin, adoptRole, rejectCurrentSession,
     isLoginDetached, recoveryConfirmed, recoveryProjection, rebindRecoveryOwner,

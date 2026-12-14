@@ -56,5 +56,5 @@ export const API_VERSION_PREFIX = '/api/v1';
 // Session token from auth_token.js (R17 / CUT-2). null when logged out / OFF, so apiFetch attaches
 // no Authorization header until a session is minted. (No direct Web-Storage access here.)
 export function getSessionToken() {
-  return getAuthToken();
+  return getAuthToken(getApiBase());
 }

@@ -712,6 +712,10 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
         const accept = auth.beginLogin({
           isCurrent: () => ownsAttempt(attempt),
           expectedRole: expectedAuthRole(),
+          onAccountReplaced: () => {
+            accountBoundaryResetDuringLogin = true;
+            clearAccountDerivedDraft();
+          },
           resetAccount: ({ accountSwitch, nextUserId } = {}) => {
             const resetOk = resetLocalSession({ allowForeignDetach: true,
               clearAccountStateOnForeignDetach: true, nextUserId });
@@ -724,10 +728,11 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
             return true;
           },
         });
+        const verifyBase = getApiBase();
         const r = await apiFetch('/auth/otp/verify', { method: 'POST', body: { phone, code } });
         if (!ownsAttempt(attempt)) {
           const lateToken = typeof r?.token === 'string' ? r.token.trim() : '';
-          if (lateToken) {
+          if (lateToken && verifyBase === getApiBase()) {
             // Best-effort cleanup only. The response was observed, so revoke the
             // newly minted session without ever installing it as local authority.
             // A lost response or failed cleanup still needs a later server guarantee.
@@ -800,6 +805,18 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     passengerIdentity = result.user;
     confirmedAttempt = attempt;
     clearSmokeRole();
+    if (result.restoredLocalAccount && user.get().onboarded === true) {
+      if (!auth.finishLogin()) { returnToAuthVerification(); return; }
+      // The completed profile was hidden, not a new registration. Restore
+      // only fresh auth facts; never pass its car/documents through finish().
+      const profile = user.get();
+      if (profile.role !== result.user.activeRole || profile.phone !== attempt.phone
+          || profile.phoneVerified !== result.user.phoneVerified) {
+        user.set({ role: result.user.activeRole, phone: attempt.phone, phoneVerified: result.user.phoneVerified });
+      }
+      go(readNameDraft(result.user.userId) ? '/onboarding?step=name' : '/profile');
+      return;
+    }
     if (!verifyPhoneOnly && (!currentUser.onboarded || accountBoundaryResetDuringLogin)) {
       user.set({
         welcomeSeen: true,
@@ -1228,7 +1245,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
     const owner = passengerIdentity;
     const token = backend ? getSessionToken() : null;
     const base = backend ? getApiBase() : null;
-    const credential = { token, userId: owner?.userId, sessionId: owner?.sessionId,
+    const credential = { base, token, userId: owner?.userId, sessionId: owner?.sessionId,
       ownerVersion: backend ? getAuthOwnerVersion() : null };
     const verifiedPhone = backend ? getAuthPhone() : null;
     const mounted = () => ownsScreen() && root.querySelector('#ob-firstname') === first;
@@ -1335,9 +1352,10 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
         clearNameDraft();
         advance();
       } catch (error) {
-        if (!mounted()) return;
         if (error.status === 401) {
-          if (base === getApiBase() && auth?.rejectCurrentSession(credential)) {
+          const rejected = auth?.rejectCurrentSession(credential, mounted());
+          if (!mounted()) return;
+          if (rejected) {
             expiredOwnerId = owner.userId;
             nameOnly = false;
             // These are hints for a NEW login, not authority. Never switch to a
@@ -1351,6 +1369,7 @@ export default function onboarding(renderContext = { isCurrent: () => true }, au
           }
           return;
         }
+        if (!mounted()) return;
         const failure = nameSaveFailure(error);
         blockedUntil = failure.action === 'retry' ? null : failure.action;
         nextBtn.textContent = blockedUntil ? saveLabel : 'Повторить сохранение';

@@ -10,6 +10,33 @@
 // behaviourally asserts that). Bare `localStorage` access with the literal key keeps the gate able to
 // resolve it.
 export const AUTH_STORAGE_KEY = 'bazardrive.auth.v1';
+export const DATA_OWNER_KEY = 'bazardrive.local_data_owner.v1';
+function publicBackendAddress(base) {
+  try {
+    const url = new URL(base, 'https://relative.invalid');
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+  } catch { return false; }
+}
+
+// Rotate a non-secret cache generation, never serialize a credential object.
+export function writeDataOwner({ base, userId, legacyDraft = false }) {
+  if (!publicBackendAddress(base)) throw new Error('Unsupported data owner address');
+  const raw = JSON.stringify({ base, userId, generation: crypto.randomUUID(), legacyDraft });
+  localStorage.setItem(DATA_OWNER_KEY, raw);
+  if (localStorage.getItem(DATA_OWNER_KEY) !== raw) throw new Error('Local data boundary not persisted');
+}
+
+export function localDataOwner() {
+  const raw = localStorage.getItem(DATA_OWNER_KEY);
+  if (raw === null) return null;
+  const owner = JSON.parse(raw);
+  if (!owner || !OWNER_VERSION.test(owner.generation) || typeof owner.base !== 'string'
+      || !(owner.userId === null || typeof owner.userId === 'string' && owner.userId.length > 0)) {
+    throw new Error('Unreadable local data boundary');
+  }
+  return owner;
+}
+
 const STORAGE_KEY = 'bazardrive.auth.v1';
 export const AUTH_CLEAR_FOREIGN = 'foreign';
 const REJECTED_PROJECTION_KEY = 'bazardrive.auth.rejected_projection.v1';
@@ -110,8 +137,16 @@ function loadForTab() {
 // The bearer token, or null when no session (the OFF / logged-out default).
 // If another tab replaced the shared record, return null rather than sending
 // the replacement actor's credential from stale UI.
-export function getAuthToken() {
-  const t = loadForTab().token;
+export function getAuthToken(base) {
+  const record = loadForTab();
+  if (base !== undefined && record.base && record.base !== base) return null;
+  if (base && record.token && !record.base) {
+    try {
+      const owner = localDataOwner();
+      if (owner?.userId && owner.base !== base) return null;
+    } catch { return null; }
+  }
+  const t = record.token;
   return typeof t === 'string' && t ? t : null;
 }
 
@@ -240,7 +275,8 @@ export function getAuthPhone() {
   return typeof phone === 'string' && phone ? phone : null;
 }
 
-export function setAuth({ token, userId, phone } = {}) {
+export function setAuth({ token, userId, phone, base } = {}) {
+  if (base && !publicBackendAddress(base)) return false;
   const previousMarker = markerMatches() ? marker : { state: 'rejected' };
   blocked = true;
   let succeeded = false;
@@ -251,12 +287,13 @@ export function setAuth({ token, userId, phone } = {}) {
       token: token || null,
       userId: userId || null,
       phone: phone || null,
+      ...(base && { base }),
       ownerVersion,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     pendingWrite = next;
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-    if (!token || !userId || saved?.token !== token || saved?.userId !== userId
+    if (!token || !userId || saved?.token !== token || saved?.userId !== userId || saved?.base !== next.base
         || saved?.phone !== (phone || null) || saved?.ownerVersion !== ownerVersion) return false;
     blocked = false;
     tabUserId = userId;

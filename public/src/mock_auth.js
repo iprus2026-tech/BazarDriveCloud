@@ -16,8 +16,8 @@
 // per-identity scoped history can be re-introduced once we have a stable
 // user id to scope keys under.
 
-import { user, clearNameDraft } from './state.js';
-import { clearUserScopedStorage, clearUserScopedCachesPreservingAuth,
+import { user, clearNameDraft, retireLocalData, suspendLocalData } from './state.js';
+import { clearUserScopedStorage, clearUserScopedCachesPreservingAuth, verifyClearedAccountStores,
   AUTH_CLEAR_FOREIGN } from './storage_boundary.js';
 export { AUTH_CLEAR_FOREIGN };
 import { clearSmokeRole } from './smoke_role.js';
@@ -41,6 +41,7 @@ export function resetLocalSession({ allowForeignDetach = false,
   clearAccountStateOnForeignDetach = false, expectedAuth, nextUserId } = {}) {
   const cleared = clearUserScopedStorage({ expectedAuth });
   if (cleared === false) return false;
+  if (cleared !== AUTH_CLEAR_FOREIGN || (allowForeignDetach && clearAccountStateOnForeignDetach)) retireLocalData();
   clearNameDraft({ exceptUserId: nextUserId });
   clearSmokeRole();
   clearTelegramInitData();
@@ -54,6 +55,21 @@ export function resetLocalSession({ allowForeignDetach = false,
   }
   user.reset();
   return true;
+}
+
+// A fresh server read proved that a different account now owns the slot.
+// Clear the old local data, NOT the credential just verified by the backend.
+export function replaceLocalAccountData() {
+  suspendLocalData();
+  clearUserScopedCachesPreservingAuth();
+  verifyClearedAccountStores();
+  clearNameDraft();
+  clearSmokeRole();
+  clearTelegramInitData();
+  if (!user.reset({ verify: true })) {
+    suspendLocalData();
+    throw new Error('Previous local profile has not been cleared');
+  }
 }
 
 // Full mock logout: clears local user-scoped state and navigates to the

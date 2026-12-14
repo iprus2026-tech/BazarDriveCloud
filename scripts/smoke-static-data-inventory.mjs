@@ -68,6 +68,7 @@ const CLEARED = [
 //   documented:false → must NOT appear in storage_boundary.js at all.
 //   session:true     → lives in sessionStorage (seeded there for the clear test).
 const NOT_CLEARED = [
+  { key: 'bazardrive.local_data_owner.v1', documented: true }, // full reset retires the owner, not the generation fence
   { key: 'bazardrive.profile_name_draft.v1', documented: true, session: true }, // resetLocalSession
   { key: 'bazardrive.user.v1', documented: true },            // reset by auth flow (user.reset)
   { key: 'bazardrive.smoke_role.v1', documented: true, session: true }, // reset by auth flow (clearSmokeRole)
@@ -254,6 +255,13 @@ try {
   mod.clearUserScopedStorage();
   const isCleared = (v) => v === null || v === '' || v === '{}' || v === '[]';
   const leaked = CLEARED.filter((k) => !isCleared(ls.get(k) ?? null));
+  const undetected = CLEARED.filter(key => key !== 'bazardrive.auth.v1').filter(key => {
+    ls.set(key, SENTINEL);
+    try { mod.verifyClearedAccountStores(); return true; }
+    catch { return false; }
+    finally { ls.delete(key); }
+  });
+  expect('confirmed account replacement detects any surviving private store', undetected.length === 0, undetected.join(', '));
   expect('clearUserScopedStorage() actually clears every cleared key, incl. map stores (no logout data leak)',
     leaked.length === 0, leaked.length ? 'NOT cleared: ' + leaked.join(', ') : '');
   const wiped = NOT_CLEARED.filter((e) => (e.session ? ss : ls).get(e.key) !== SENTINEL).map((e) => e.key);

@@ -272,9 +272,10 @@ async function authStorageSyncCase(name) {
   const preserve = sameActor || name === 'same-actor-rotation';
   assert.equal(sessionStorage.getItem(nameDraftKey), preserve ? ownDraft : null,
     'check actual storage in the receiving tab, not just a filtered read');
-  if (preserve) assert.equal(readNameDraft('a').firstName, 'Черновик');
+  if (preserve) assert.equal(readNameDraft('a'), null, 'retained is not readable before fresh confirmation');
   if (sameActor) {
-    assert.deepEqual(user.get(), { ...profile, firstName: null }, 'unconfirmed replacement cannot reuse the old bearer name');
+    assert.equal(user.get().firstName, null);
+    assert.equal(user.get().onboarded, false, 'unconfirmed replacement cannot open the retained local account');
     assert.equal(dom.elements.app.children[0].dataset.authBootState, 'SESSION_RECONCILING');
     // A queued removal that no longer matches the raw record must not erase the new owner's draft.
     dom.storageEvent({ key: auth.AUTH_STORAGE_KEY, newValue: null });
@@ -284,6 +285,7 @@ async function authStorageSyncCase(name) {
     await flush();
     assert.equal(location.hash, route, 'same-account refresh stays on the product route');
     assert.deepEqual(user.get(), { ...profile, displayName: 'Current passenger' });
+    assert.equal(readNameDraft('a').firstName, 'Черновик');
     assert.equal(auth.getAuthToken(), 'refreshed-token');
     assert.ok(products > 1, 'product route resumes after reconciliation');
     assert.ok(requests.slice(1).every(value => value === 'Bearer refreshed-token'));
@@ -1300,14 +1302,15 @@ async function appCase(name) {
   const dom = installDOM({ parseMarkup: true });
   const { register, go, setScreenChromeMount } = await import('../public/src/router.js');
   const { user } = await import('../public/src/state.js');
-  const rejected = ['anonymous', 'anonymous-passenger'].includes(name);
+  const rejected = ['anonymous', 'anonymous-passenger', 'legacy-mismatch'].includes(name);
   // Contradictory legacy flags must not grant authentication or cause a
   // welcome/onboarding redirect loop. OFF/confirmed retain existing UX guards.
   user.set({ welcomeSeen: name !== 'no-token' && !rejected,
     onboarded: true, role: name === 'anonymous-passenger' ? 'passenger' : 'driver', phoneVerified: true });
   const originalProfile = localStorage.getItem('bazardrive.user.v1');
+  const cachedId = name === 'legacy-mismatch' ? 'cached-id' : name.startsWith('retry-') ? 'retry-user' : 'user-a';
   if (name !== 'no-token') localStorage.setItem('bazardrive.auth.v1',
-    JSON.stringify({ token: 'fixture-token', userId: 'cached-id' }));
+    JSON.stringify({ token: 'fixture-token', userId: cachedId }));
   const originalAuth = localStorage.getItem('bazardrive.auth.v1');
   globalThis.__BD_API_BASE__ = name === 'off' ? '' : 'https://api.invalid';
   let products = 0;
@@ -1345,7 +1348,7 @@ async function appCase(name) {
     go('/boot-proof?deep=2'); go('/boot-proof?deep=2'); await flush();
     assert.equal(products, 0); assert.equal(dom.starts(), 0);
 
-    if (name === 'valid') first.resolve(response({ user: userDTO() }));
+    if (name === 'valid' || name === 'legacy-mismatch') first.resolve(response({ user: userDTO() }));
     else if (rejected) first.resolve(response({ user: null }));
     else if (name === 'retry-network') first.reject(new TypeError('fixture network'));
     else if (name === 'retry-malformed') first.resolve(response({ user: { userId: 'incomplete' } }));
@@ -1411,7 +1414,7 @@ async function appAuthenticatedIncompleteCase(entry) {
   const { register, go, setScreenChromeMount } = await import('../public/src/router.js');
   const { user } = await import('../public/src/state.js');
   user.set({ welcomeSeen: false, onboarded: false, role: null });
-  localStorage.setItem('bazardrive.auth.v1', JSON.stringify({ token: 'fixture-token', userId: 'cached-id' }));
+  localStorage.setItem('bazardrive.auth.v1', JSON.stringify({ token: 'fixture-token', userId: 'user-a' }));
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   const sessionRequests = [];
   globalThis.fetch = async (url) => {
@@ -2758,19 +2761,21 @@ async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
   };
   const click = async id => { assert.ok(node(id), id); node(id).click(); await flush(); };
   const token = () => 'name-fixture-' + generation;
-  const session = () => ({ ...userDTO('a'), sessionId: 'name-session-' + generation, activeRole: role, profileName: stored });
-  const fixture = { auth, dom, user, router, phone, writes, node, input, click, readNameDraft, refuse: null };
+  const session = () => ({ ...userDTO(fixture.account), sessionId: 'name-session-' + generation, activeRole: role, profileName: stored });
+  const fixture = { auth, dom, user, router, phone, writes, node, input, click, readNameDraft,
+    account: 'a', refuse: null, confirm: null, denyOtp: false };
   if (!wizard) localStorage.setItem(auth.AUTH_STORAGE_KEY, JSON.stringify({ token: token(), userId: 'a', phone }));
   globalThis.__BD_API_BASE__ = 'https://api.invalid';
   location.hash = wizard ? '#/onboarding?step=phone' : '#/onboarding?step=name';
   globalThis.fetch = async (url, options) => {
     if (url.endsWith('/otp/request')) return response({ ok: true, codeLength: 4 });
     if (url.endsWith('/otp/verify')) {
+      if (fixture.denyOtp) return response({ code: 'OTP_INVALID' }, 401);
       generation++;
       return response({ token: token(), user: { ...session(), roles: [role] } });
     }
     assert.equal(options.headers.Authorization, 'Bearer ' + token());
-    if (url.endsWith('/auth/session')) return response({ user: session() });
+    if (url.endsWith('/auth/session')) return fixture.confirm ? fixture.confirm(session()) : response({ user: session() });
     assert.ok(url.endsWith('/auth/session/profile-name'), url);
     const payload = JSON.parse(options.body);
     assert.deepEqual(Object.keys(payload).sort(), ['firstName', 'lastName']);
@@ -2778,7 +2783,7 @@ async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
     if (fixture.refuse) return fixture.refuse();
     const firstName = payload.firstName.trim(), lastName = payload.lastName.trim() || null;
     stored = { firstName, lastName, displayName: [firstName, lastName].filter(Boolean).join(' ') };
-    return response({ userId: 'a', sessionId: session().sessionId, profileName: stored });
+    return response({ userId: fixture.account, sessionId: session().sessionId, profileName: stored });
   };
   await import('../public/src/app.js'); await flush();
   router.setScreenChromeMount(null); // the unrelated driver ride strip polls while a product screen is mounted
@@ -2800,6 +2805,152 @@ async function nameFormFixture(role, { wizard = false, legacy = false } = {}) {
   if (wizard) await fixture.login();
   assert.equal(writes.length, 0, 'loading or login never uploads a name');
   return fixture;
+}
+
+// R2-T01..T10/T20/T21: use actual navigation/OTP/GET/PUT; no database or SMS.
+async function recoveryBoundaryCase(scenario, role) {
+  const f = await nameFormFixture(role);
+  const keys = ['bazardrive.favorite_routes.v1', 'bazardrive.order_form.v1', 'bazardrive.draft.v2', 'bazardrive.ride_history.v1'];
+  const records = [JSON.stringify([{ id: 'fav-A', role, pickup: 'А', dropoff: 'Б', customLabel: 'Избранное А' }]),
+    '{"mode":"now","price":150,"comment":"order-A"}', JSON.stringify({ role, type: 'trip', from: 'А', to: 'Б', comment: 'publication-A' }),
+    '[{"tripId":"ride-A"}]'];
+  keys.forEach((key, i) => localStorage.setItem(key, records[i]));
+  f.user.set({ vehicleMake: 'Fixture A', vehicleModel: 'Model A', driverDocuments: {
+    driverLicense: { status: 'uploaded' }, taxiOsago: { status: 'review_required' }, taxiRegistry: { status: 'uploaded' },
+  } });
+  const { appendGarageVehicle } = await import('../public/src/state.js');
+  const { loadFavoriteRoutes } = await import('../public/src/favorite_routes.js');
+  appendGarageVehicle({ model: 'Garage A', color: 'Grey', plate: 'TEST' }, { makeActive: true });
+  const profile = localStorage.getItem('bazardrive.user.v1');
+  const unchanged = () => {
+    assert.deepEqual(keys.map(key => localStorage.getItem(key)), records, 'unrelated owner stores must survive');
+    assert.equal(localStorage.getItem('bazardrive.user.v1'), profile, 'whole completed profile including documents and garage');
+  };
+  const rejected = deferred();
+  const sentToken = f.auth.getAuthToken();
+  f.refuse = () => rejected.promise;
+  f.input('ob-firstname', 'Новое'); await f.click('ob-next');
+  if (scenario.startsWith('late-')) {
+    f.router.go('/feed'); await flush(); assert.equal(f.node('ob-firstname'), null);
+    if (scenario === 'late-backend') {
+      globalThis.__BD_API_BASE__ = 'https://other.invalid';
+      const { getSessionToken } = await import('../public/src/api_config.js');
+      assert.equal(getSessionToken(), null, 'do not transmit the original credential to this backend');
+    }
+    if (scenario === 'late-renewed') {
+      f.router.go('/onboarding?step=phone'); await flush();
+      f.input('ob-phone-input', f.phone.slice(-10)); await f.click('ob-next');
+      f.input('ob-otp-input', '1234'); await f.click('ob-next');
+    }
+    const newRoute = location.hash, newToken = f.auth.getAuthToken();
+    if (scenario === 'late-renewed') assert.notEqual(newToken, sentToken, 'fresh OTP installed a different credential');
+    rejected.resolve(response({}, 401)); await flush();
+    if (scenario === 'late-current') {
+      assert.equal(f.auth.getAuthToken(), null, 'T08: a disposed form cannot keep an expired session authorized');
+      assert.notEqual(location.hash, '#/feed'); assert.equal(f.user.get().onboarded, false);
+    } else {
+      assert.equal(f.auth.getAuthToken(), newToken); assert.equal(location.hash, newRoute);
+    }
+    assert.equal(f.writes.length, 1);
+    return;
+  }
+  rejected.resolve(response({}, 401)); await flush();
+  assert.equal(f.auth.getAuthToken(), null); assert.equal(f.user.get().vehicleMake, null);
+  if (scenario === 'protected') {
+    assert.deepEqual(loadFavoriteRoutes(), []);
+    f.user.set({ welcomeSeen: true }); // a temporary login screen must not persist its blank projection
+  }
+  assert.equal(f.node('ob-finish'), null); unchanged();
+  if (scenario === 'foreign' || scenario === 'cleanup-retry') f.account = 'b';
+  if (scenario === 'other-backend') globalThis.__BD_API_BASE__ = 'https://other.invalid';
+  f.denyOtp = scenario === 'denied';
+  f.input('ob-phone-input', f.phone.slice(-10)); await f.click('ob-next');
+  const proof = deferred();
+  let serverUser;
+  f.confirm = u => { serverUser = u; return proof.promise; };
+  f.input('ob-otp-input', '1234'); await f.click('ob-next');
+  unchanged(); // the candidate, even if it names B, is NOT the confirming GET
+  assert.equal(f.user.get().onboarded, false);
+  assert.equal(f.node('ob-firstname'), null);
+  if (scenario === 'denied') {
+    assert.equal(serverUser, undefined); assert.equal(f.auth.getAuthToken(), null);
+    assert.equal(JSON.parse(sessionStorage.getItem(nameDraftKey)).firstName, 'Новое');
+    assert.equal(f.readNameDraft('a'), null); return;
+  }
+  assert.ok(serverUser);
+  if (scenario === 'mismatch') {
+    proof.resolve(response({ user: { ...serverUser, userId: 'not-the-OTP-owner' } })); await flush();
+    unchanged(); assert.deepEqual(loadFavoriteRoutes(), []);
+    assert.equal(f.user.get().onboarded, false); assert.equal(f.node('ob-firstname'), null); return;
+  }
+  if (scenario === 'protected') {
+    let mounts = 0;
+    f.router.register('/new', () => { mounts++; return new f.dom.Element('article'); });
+    f.router.go('/new'); await flush();
+    assert.equal(mounts, 0); assert.equal(f.readNameDraft('a'), null);
+    assert.deepEqual(loadFavoriteRoutes(), []); unchanged();
+    proof.resolve(response({}, 503)); await flush(); assert.equal(mounts, 0); return;
+  }
+  if (scenario === 'unavailable') {
+    proof.resolve(response({ code: 'UNAVAILABLE' }, 503)); await flush(); unchanged();
+    assert.equal(f.user.get().onboarded, false); assert.equal(f.node('ob-firstname'), null);
+    f.confirm = null; await f.click('ob-next');
+    assert.equal(f.node('ob-firstname').value, 'Новое'); assert.equal(f.user.get().onboarded, true);
+    assert.equal(f.writes.length, 1, 're-confirmation does not upload the draft');
+    unchanged();
+    return;
+  }
+  const remove = localStorage.removeItem;
+  if (scenario === 'cleanup-retry') localStorage.removeItem = key => { if (key !== keys[0]) remove(key); };
+  proof.resolve(response({ user: serverUser })); await flush();
+  if (scenario === 'cleanup-retry') {
+    assert.equal(localStorage.getItem(keys[0]), records[0], 'injected incomplete cleanup');
+    assert.deepEqual(loadFavoriteRoutes(), []);
+    assert.equal(f.user.get().onboarded, false); assert.equal(f.node('ob-firstname'), null);
+    assert.equal(JSON.parse(localStorage.getItem(f.auth.DATA_OWNER_KEY)).userId, 'a', 'failed purge cannot relabel residue');
+    localStorage.removeItem = remove;
+    f.confirm = null; await f.click('ob-next');
+  }
+  if (['foreign', 'other-backend', 'cleanup-retry'].includes(scenario)) {
+    for (const key of keys) assert.equal(localStorage.getItem(key), null);
+    assert.notEqual(f.user.get().vehicleMake, 'Fixture A');
+    assert.equal(f.readNameDraft(f.account), null); assert.equal(sessionStorage.getItem(nameDraftKey), null);
+    assert.equal(f.user.get().onboarded, false); return;
+  }
+  unchanged();
+  assert.equal(f.user.get().onboarded, true);
+  assert.equal(loadFavoriteRoutes()[0].id, 'fav-A');
+  assert.equal(f.user.get().driverGarage.vehicles[0].model, 'Garage A');
+  assert.equal(f.node('ob-firstname').value, 'Новое');
+  f.refuse = null; await f.click('ob-next');
+  assert.equal(location.hash, '#/profile', 'existing profile does not repeat full onboarding');
+  assert.equal(f.user.get().displayName, 'Новое'); unchanged();
+}
+
+// Replay exactly the two possible receiving-tab payloads against a real
+// logout + fresh OTP/GET. The Edge test independently freezes an actual tab.
+async function delayedDraftCase() {
+  const f = await nameFormFixture('passenger');
+  f.input('ob-firstname', 'До выхода');
+  const before = sessionStorage.getItem(nameDraftKey);
+  assert.ok(before);
+  const { performLocalLogout } = await import('../public/src/mock_auth.js');
+  assert.equal(performLocalLogout({ navigate: () => false }), true);
+  f.router.go('/onboarding?step=phone'); await flush(); await f.login();
+  f.input('ob-firstname', 'После входа');
+  const after = sessionStorage.getItem(nameDraftKey);
+  assert.ok(after);
+  for (const [tabDraft, wanted] of [[before, null], [after, after]]) {
+    sessionStorage.setItem(nameDraftKey, tabDraft);
+    for (let delivery = 0; delivery < 2; delivery++) {
+      f.dom.storageEvent({ key: f.auth.AUTH_STORAGE_KEY, newValue: null });
+      await flush();
+      assert.equal(sessionStorage.getItem(nameDraftKey), wanted, 'physical key after delayed/duplicate logout');
+    }
+  }
+  assert.notEqual(JSON.parse(before).generation, JSON.parse(after).generation);
+  assert.deepEqual(Object.keys(JSON.parse(localStorage.getItem(f.auth.DATA_OWNER_KEY))).sort(),
+    ['base', 'generation', 'legacyDraft', 'userId'], 'generation record contains no credential/OTP');
 }
 
 async function profileNameCase(scenario, role = 'passenger') {
@@ -2876,9 +3027,10 @@ async function profileNameCase(scenario, role = 'passenger') {
     assert.ok(f.node('ob-phone-input')); assert.equal(f.node('ob-skip'), null);
     assert.equal(f.auth.getAuthToken(), null); assert.equal(f.user.get().firstName, null);
     assert.match(f.node('ob-err').textContent, /Сессия истекла/);
-    assert.equal(f.readNameDraft('a').firstName, 'Мария');
+    assert.equal(JSON.parse(sessionStorage.getItem(nameDraftKey)).firstName, 'Мария');
+    assert.equal(f.readNameDraft('a'), null);
     f.refuse = null; await f.login(); assert.equal(f.node('ob-firstname').value, 'Мария');
-    await f.click('ob-next'); await f.finish();
+    await f.click('ob-next'); assert.equal(location.hash, '#/profile');
     assert.equal(f.user.get().firstName, 'Мария'); return;
   }
   const message = { network: /по сети/, 'wrong-owner': /корректное подтверждение/, 'wrong-name': /корректное подтверждение/,
@@ -2914,7 +3066,8 @@ async function nameWizardCase(scenario, role) {
     oldSkip.click(); await flush();
     assert.ok(f.node('ob-phone-input')); assert.equal(f.node('ob-skip'), null); assert.equal(f.node('ob-finish'), null);
     assert.equal(f.user.get().onboarded, false); assert.equal(f.auth.getAuthToken(), null);
-    assert.equal(f.user.get().firstName, null); assert.equal(f.readNameDraft('a').firstName, 'Новый');
+    assert.equal(f.user.get().firstName, null); assert.equal(f.readNameDraft('a'), null);
+    assert.equal(JSON.parse(sessionStorage.getItem(nameDraftKey)).firstName, 'Новый');
     f.refuse = null; await f.login();
     assert.equal(f.node('ob-firstname').value, 'Новый'); assert.equal(f.user.get().firstName, 'Марина');
     assert.equal(f.writes.length, 1, 'recovery does not send the draft');
@@ -3562,6 +3715,9 @@ if (process.argv[2] === '--onboarding-detach-case') {
   console.log('PASS actual app OTP/retry repair: ' + process.argv[3]);
 } else if (process.argv[2] === '--profile-name-case') {
   await profileNameCase(process.argv[3], process.argv[4]);
+} else if (process.argv[2] === '--recovery-boundary-case') {
+  if (process.argv[3] === 'delayed-logout') await delayedDraftCase();
+  else await recoveryBoundaryCase(process.argv[3], process.argv[4] || 'passenger');
 } else if (process.argv[2] === '--name-wizard-case') {
   await nameWizardCase(process.argv[3], process.argv[4]);
 } else if (process.argv[2] === '--login-handoff-case') {
@@ -3650,7 +3806,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     });
     assert.ok((await c.beginLogin()({ token: 'current', user: { ...owner, roles: ['passenger'] } })).ok);
     assert.equal(c.roleConfirmed('passenger'), true);
-    const binding = { token, userId: 'a', sessionId: owner.sessionId, ownerVersion: null };
+    const binding = { base: '', token, userId: 'a', sessionId: owner.sessionId, ownerVersion: null };
     assert.equal(c.rejectCurrentSession({ ...binding, token: 'superseded' }), false);
     assert.equal(c.rejectCurrentSession({ ...binding, sessionId: 'other-session' }), false);
     assert.equal(c.getSnapshot().state, 'AUTHENTICATED');
@@ -4732,6 +4888,12 @@ if (process.argv[2] === '--onboarding-detach-case') {
       });
     }
   }
+  for (const scenario of ['same', 'foreign', 'other-backend', 'cleanup-retry', 'denied', 'unavailable', 'mismatch', 'protected',
+    'late-current', 'late-renewed', 'late-backend', 'delayed-logout']) {
+    await check('R2 data/credential boundary: ' + scenario, () =>
+      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--recovery-boundary-case', scenario],
+        { stdio: 'pipe', encoding: 'utf8', timeout: 15000 }));
+  }
   for (const scenario of ['expired', 'network', 'legacy', 'autofill']) {
     await check('driver name editor: ' + scenario, () => {
       execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--profile-name-case', scenario, 'driver'],
@@ -4888,7 +5050,7 @@ if (process.argv[2] === '--onboarding-detach-case') {
     await check('H: superseded ' + oldKind + ' cannot replace the latest snapshot', async () => {
       const first = deferred(), second = deferred();
       const signals = [];
-      const c = fixture({ requestSession: ({ signal }) => {
+      const c = fixture({ readUserId: () => 'latest', requestSession: ({ signal }) => {
         signals.push(signal); return (signals.length === 1 ? first : second).promise;
       } });
       const p1 = c.reconcile(); await flush();
@@ -4943,7 +5105,8 @@ if (process.argv[2] === '--onboarding-detach-case') {
     router.setAdmissionGuard(null);
   });
 
-  for (const scenario of ['off', 'no-token', 'valid', 'anonymous', 'anonymous-passenger', 'retry-503', 'retry-network', 'retry-malformed']) {
+  for (const scenario of ['off', 'no-token', 'valid', 'legacy-mismatch', 'anonymous', 'anonymous-passenger',
+    'retry-503', 'retry-network', 'retry-malformed']) {
     await check('actual app/router integration: ' + scenario, async () => {
       execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--app-case', scenario],
         { stdio: 'pipe', encoding: 'utf8', timeout: 15000 });

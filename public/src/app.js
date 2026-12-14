@@ -6,18 +6,22 @@ import { getTelegramLaunch } from './telegram_launch.js';
 import { applyTheme } from './theme.js';
 import { initTelegramBridge } from './telegram_bridge.js';
 import { isDriverMode } from './ride_actions.js';
-import { user, projectSessionName, clearNameDraft } from './state.js';
+import {
+  user, projectSessionName, clearNameDraft, suspendLocalData,
+  prepareLocalData, resumeLocalData, discardRetiredNameDraft, localDataAvailable,
+} from './state.js';
 import { initSwUpdate } from './sw-update.js';
 import { initFavoriteRoutes } from './favorite_routes.js';
 import { initGlobalErrorOverlay } from './app_error_overlay.js';
 import { initAppConnectionStatus } from './app_connection_status.js';
 import { getSmokeRole, resolveRole, clearSmokeRole } from './smoke_role.js';
-import { isBackendEnabled } from './api_config.js';
+import { getSessionToken, isBackendEnabled } from './api_config.js';
 import { createAuthSessionBootstrap, sessionRouteAdmission } from './auth_session_bootstrap.js';
 import {
   AUTH_STORAGE_KEY, CONFIRMED_KEY, getAuthToken, getAuthUserId, isAuthTabRejected, adoptConfirmedAuth, authOwnerAfterStorageEvent,
+  DATA_OWNER_KEY, localDataOwner,
 } from './auth_token.js';
-import { setLocalLogoutObserver, resetLocalSession, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
+import { setLocalLogoutObserver, resetLocalSession, replaceLocalAccountData, AUTH_CLEAR_FOREIGN } from './mock_auth.js';
 import { createAuthLogout } from './auth_logout.js';
 import { putSessionActiveRole } from './api_client.js';
 import { roleCorrectedRoute } from './role_gate.js';
@@ -94,10 +98,11 @@ register('/onboarding', (context) => {
   },
   resumeLogin: () => bootSession.resumeLogin(),
   currentUser: () => bootSession.getSnapshot().user,
-  rejectCurrentSession(credential) {
-    if (!context.isCurrent()) return false;
+  rejectCurrentSession(credential, keepEditor) {
+    // The operation owns the credential verdict even after its form is gone.
+    // Only the still-mounted caller owns the inline OTP transition.
     const previous = onboardingHandoffOwner;
-    onboardingHandoffOwner = context; // keep the caller mounted while it opens the OTP step
+    onboardingHandoffOwner = keepEditor && context.isCurrent() ? context : null;
     if (bootSession.rejectCurrentSession(credential)) return true;
     onboardingHandoffOwner = previous;
     return false;
@@ -286,14 +291,28 @@ document.getElementById('fab').addEventListener('click', () => {
 // A fresh tab (a phone relaunch) first takes back a server-confirmed session as a candidate, so
 // its profile projection is kept; the session read below still has to confirm it, and a refusal
 // resets the projection through onRejectedSession. Without such a record nothing changes.
+function hideBoundLocalData() {
+  try { if (!localDataOwner()?.userId) return false; }
+  catch { /* unreadable ownership is not permission to display the slot */ }
+  suspendLocalData();
+  return true;
+}
+if (isBackendEnabled()) hideBoundLocalData();
 if (isBackendEnabled() && isAuthTabRejected()) adoptConfirmedAuth();
 if (isBackendEnabled() && isAuthTabRejected()
     && user.get().role !== 'guest') user.resetCacheOnly();
 const bootSession = createAuthSessionBootstrap({
   // #1177 — lets a reload-reconstructed onboarding owner be confirmed again through the server.
   switchActiveRole: role => putSessionActiveRole(role),
+  suspendRetainedData: hideBoundLocalData,
+  prepareConfirmedData: (id, { login }) => prepareLocalData(id, { login, replace(accountSwitch) {
+    replaceLocalAccountData();
+    if (accountSwitch) consumePendingAction();
+  } }),
+  activateConfirmedData: resumeLocalData,
+  dataAvailable: localDataAvailable,
   onRejectedSession: () => {
-    if (user.get().role !== 'guest') user.resetCacheOnly();
+    if (!hideBoundLocalData() && user.get().role !== 'guest') user.resetCacheOnly();
   },
 });
 const authLogout = createAuthLogout({
@@ -322,14 +341,23 @@ const onboardingDetach = createAuthLogout({
 setLocalLogoutObserver(() => !isBackendEnabled()
   || bootSession.adoptAnonymousAfterExternalLogout());
 window.addEventListener('storage', (event) => {
-  if (event.key !== AUTH_STORAGE_KEY && event.key !== CONFIRMED_KEY && event.key !== null) return;
+  if (![AUTH_STORAGE_KEY, CONFIRMED_KEY, DATA_OWNER_KEY, null].includes(event.key)) return;
+  if (event.storageArea && event.storageArea !== localStorage) return;
+  discardRetiredNameDraft();
+  if (event.key === DATA_OWNER_KEY) {
+    if (!localDataAvailable() && !getSessionToken()) {
+      onboardingHandoffOwner = null;
+      void bootSession.reconcile();
+    }
+    return;
+  }
   const nextOwner = authOwnerAfterStorageEvent(event);
   if (nextOwner !== undefined) clearNameDraft({ exceptUserId: nextOwner });
   if (event.key === CONFIRMED_KEY || (event.key === null && nextOwner !== null)) return;
   // Legacy tabs keep their actor pin; rejected-tab logins also pin the opaque
   // write version. Even same-actor replacement must not adopt another write.
   if ((!getAuthToken() || !getAuthUserId())
-      && !(isAuthTabRejected() && user.get().role === 'guest')) user.resetCacheOnly();
+      && !(isAuthTabRejected() && user.get().role === 'guest') && !hideBoundLocalData()) user.resetCacheOnly();
   // A verified wizard may keep its own draft mounted during reconciliation,
   // but must not keep showing it after another tab removes/replaces the actor.
   const before = bootSession.getSnapshot();
@@ -383,7 +411,9 @@ function showBootSession(snapshot) {
   message.className = unknown ? 'ob-retry-state__title' : 'ob-loading-message';
   message.setAttribute('role', 'status');
   message.setAttribute('aria-live', 'polite');
-  message.textContent = recovered ? 'Вход подтверждён. Можно продолжить.'
+  message.textContent = snapshot.error?.code === 'LOCAL_DATA_BACKEND_REQUIRED'
+    ? 'Данные аккаунта сохранены. Для доступа подключите его сервер и повторите проверку.'
+    : recovered ? 'Вход подтверждён. Можно продолжить.'
     : unknown ? (snapshot.error?.code === 'AUTH_STORAGE_FAILED'
       && [authLogout, onboardingDetach].some(c => c.getSnapshot().phase === 'local-error')
       ? 'Не удалось завершить выход на устройстве' : 'Не удалось проверить вход') : 'Проверяем вход…';
@@ -480,8 +510,9 @@ bootSession.subscribe((snapshot) => {
   // Keep the current OTP/profile draft mounted while its owner awaits handoff.
   // A later route generation cannot suppress the normal boot/admission UI.
   if (onboardingHandoffOwner?.isCurrent()) return;
-  // The profile's server role switch settles its own outcome (switchProfileRole).
-  if (profileSwitchOwner?.isCurrent()) return;
+  // The profile can settle a role switch while it owns a credential, but may
+  // not keep protected DOM mounted across a terminal session rejection.
+  if (profileSwitchOwner?.isCurrent() && getSessionToken()) return;
   if (isCurrentDevDocsRoute()) {
     // Reconciliation continues, without replacing or remounting dev/docs.
     startRouterOnce();
